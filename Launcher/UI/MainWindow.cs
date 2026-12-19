@@ -118,7 +118,7 @@ public sealed class MainWindow : Window
         var layout = new Grid
         {
             RowDefinitions = new RowDefinitions("Auto,*,Auto,Auto"),
-            Margin = new Thickness(32, top, 20, 24),
+            Margin = new Thickness(32, top, 32, 24),
         };
 
         // Header: name on the left, Rules and Settings on the right.
@@ -152,7 +152,7 @@ public sealed class MainWindow : Window
             MinHeight = 0,
             BorderThickness = new Thickness(0),
             Padding = new Thickness(8),
-            Margin = new Thickness(4, 0, 0, 0),
+            Margin = new Thickness(4, 0, -8, 0),
             VerticalAlignment = VerticalAlignment.Center,
         };
         _settingsButton.Classes.Add("subtle");
@@ -231,7 +231,7 @@ public sealed class MainWindow : Window
         layout.Children.Add(_errorBar);
 
         // Account, name and Play.
-        var bottom = new StackPanel { Spacing = 10, Width = 420, HorizontalAlignment = HorizontalAlignment.Left };
+        var bottom = new StackPanel { Spacing = 10 };
 
         _accountSwitch = new AccountSwitch(_useMicrosoft ? 1 : 0);
         _accountSwitch.Changed += i => SetAccountMode(i == 1);
@@ -262,10 +262,12 @@ public sealed class MainWindow : Window
         _statusPanel.Children.Add(_progressBar);
         bottom.Children.Add(_statusPanel);
 
-        var row = new Grid { ColumnDefinitions = new ColumnDefinitions("*,8,Auto") };
+        var row = new Grid { ColumnDefinitions = new ColumnDefinitions("*,12,Auto") };
         _nicknameInput = new TextBox
         {
             MaxLength = 16,
+            Width = 280,
+            HorizontalAlignment = HorizontalAlignment.Left,
             VerticalContentAlignment = VerticalAlignment.Center,
             Text = _service.Nickname ?? "",
         };
@@ -290,7 +292,11 @@ public sealed class MainWindow : Window
             _service.SignOutMicrosoft();
             UpdateAccountUi();
         };
-        var note = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        var note = new Grid
+        {
+            ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto"),
+            VerticalAlignment = VerticalAlignment.Center,
+        };
         _signedInCheck = windows
             ? new TextBlock { Text = "\uE73E", FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"), FontSize = 14 }
             : new TextBlock { Text = "\u2713", FontSize = 15, FontWeight = FontWeight.Bold };
@@ -298,9 +304,17 @@ public sealed class MainWindow : Window
         _signedInCheck.VerticalAlignment = VerticalAlignment.Center;
         _signedInCheck.Margin = new Thickness(0, 0, 8, 0);
         note.Children.Add(_signedInCheck);
+        Grid.SetColumn(_microsoftNoteText, 1);
         note.Children.Add(_microsoftNoteText);
+        Grid.SetColumn(_signOutLink, 2);
         note.Children.Add(_signOutLink);
-        _microsoftNote = new Border { IsVisible = false, MinHeight = 32, Child = note };
+        _microsoftNote = new Border
+        {
+            IsVisible = false,
+            MinHeight = 32,
+            HorizontalAlignment = HorizontalAlignment.Left,
+            Child = note,
+        };
         row.Children.Add(_microsoftNote);
 
         _playButton = new Button
