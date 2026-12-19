@@ -10,6 +10,7 @@ internal static class Strings
     public static string NicknamePlaceholder(bool ru) => ru ? "Введите никнейм" : "Enter nickname";
     public static string MicrosoftHint(bool ru) => ru ? "Вход откроется в браузере после нажатия «Играть»" : "Sign-in opens in your browser when you press Play";
     public static string SignedInAs(string name, bool ru) => ru ? $"Вы вошли как {name}" : $"Signed in as {name}";
+    public static string WaitingForSignIn(bool ru) => ru ? "Ожидание входа..." : "Waiting for sign-in...";
     public static string SignOut(bool ru) => ru ? "Выйти" : "Sign out";
     public static string OpenSignInPage(bool ru) => ru ? "Открыть страницу входа" : "Open sign-in page";
     public static string CodeCopied(bool ru) => ru ? "Код скопирован" : "Code copied";

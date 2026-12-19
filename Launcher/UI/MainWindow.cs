@@ -33,6 +33,7 @@ public sealed class MainWindow : Window
     private readonly Border _microsoftNote;
     private readonly TextBlock _microsoftNoteText;
     private readonly HyperlinkButton _signOutLink;
+    private readonly Control _signedInCheck;
     private readonly StackPanel _signInPanel;
     private readonly SelectableTextBlock _signInCode;
     private readonly HyperlinkButton _signInLink;
@@ -268,6 +269,13 @@ public sealed class MainWindow : Window
             UpdateAccountUi();
         };
         var note = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        _signedInCheck = windows
+            ? new TextBlock { Text = "\uE73E", FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"), FontSize = 14 }
+            : new TextBlock { Text = "\u2713", FontSize = 15, FontWeight = FontWeight.Bold };
+        ((TextBlock)_signedInCheck).Foreground = new SolidColorBrush(Color.FromRgb(108, 203, 95));
+        _signedInCheck.VerticalAlignment = VerticalAlignment.Center;
+        _signedInCheck.Margin = new Thickness(0, 0, 8, 0);
+        note.Children.Add(_signedInCheck);
         note.Children.Add(_microsoftNoteText);
         note.Children.Add(_signOutLink);
         _microsoftNote = new Border { IsVisible = false, MinHeight = 32, Child = note };
@@ -384,14 +392,18 @@ public sealed class MainWindow : Window
         TrySave();
     }
 
-    private void UpdateAccountUi()
+    private void UpdateAccountUi() => ShowAccount(_service.MicrosoftAccountName);
+
+    private void ShowAccount(string? name)
     {
         _nicknameInput.IsVisible = !_useMicrosoft;
         _microsoftNote.IsVisible = _useMicrosoft;
-        var name = _service.MicrosoftAccountName;
-        _microsoftNoteText.Text = name is null ? Strings.MicrosoftHint(_russian) : Strings.SignedInAs(name, _russian);
+        _signedInCheck.IsVisible = name is not null;
+        _microsoftNoteText.Text = name is not null ? Strings.SignedInAs(name, _russian)
+            : _isLaunching ? Strings.WaitingForSignIn(_russian)
+            : Strings.MicrosoftHint(_russian);
         _signOutLink.Content = Strings.SignOut(_russian);
-        _signOutLink.IsVisible = name is not null;
+        _signOutLink.IsVisible = name is not null && !_isLaunching;
     }
 
     private SignInCode? _shownCode;
@@ -480,6 +492,7 @@ public sealed class MainWindow : Window
             var message = p.Message;
             SetStatus(_ => message, p.Fraction);
             ShowSignInCode(p.SignIn);
+            if (p.SignedInAs is { } account) ShowAccount(account);
         });
 
         try
@@ -535,7 +548,8 @@ public sealed class MainWindow : Window
         _cancelButton.IsVisible = !idle;
         _cancelButton.IsEnabled = !idle;
         _accountSwitch.IsEnabled = idle;
-        _microsoftNote.IsVisible = idle && _useMicrosoft;
+        _signOutLink.IsVisible = idle && _signedInCheck.IsVisible;
+        if (!idle && _useMicrosoft && !_signedInCheck.IsVisible) _microsoftNoteText.Text = Strings.WaitingForSignIn(_russian);
         _nicknameInput.IsEnabled = idle;
         _settingsButton.IsEnabled = idle;
     }

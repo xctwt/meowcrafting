@@ -7,7 +7,7 @@ using CmlLib.Core.Auth;
 
 namespace Meowcrafting;
 
-public sealed record LaunchProgress(string Message, double? Fraction, SignInCode? SignIn = null);
+public sealed record LaunchProgress(string Message, double? Fraction, SignInCode? SignIn = null, string? SignedInAs = null);
 
 /// <summary>Build-time distribution settings, embedded from Assets/channel.json.</summary>
 internal sealed class ChannelConfig
@@ -193,6 +193,8 @@ public sealed partial class LauncherService
                     ? $"Не удалось связаться с Microsoft: {e.Message}"
                     : $"Couldn't reach Microsoft: {e.Message}", e);
             }
+            progress.Report(new LaunchProgress(Russian ? $"Вы вошли как {session.Username}" : $"Signed in as {session.Username}",
+                null, SignedInAs: session.Username));
         }
         else
         {

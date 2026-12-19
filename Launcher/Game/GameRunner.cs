@@ -263,7 +263,8 @@ public static class GameRunner
             Session = session,
             MaximumRamMb = maxRamMb,
             MinimumRamMb = minRamMb,
-            DockName = "Meowcrafting",
+            // No DockName: CmlLib emits it as "-Xdock:name <value>" (two tokens) on every OS, and
+            // Java on Windows/Linux refuses to start with -Xdock. macOS gets -Xdock:name=... below.
             VersionType = "Meowcrafting",
             ArgumentDictionary = new Dictionary<string, string>
             {
