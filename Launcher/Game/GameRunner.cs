@@ -23,7 +23,9 @@ public static class GameRunner
 
     // LWJGL 2 (Minecraft 1.7.10) must NOT receive -XstartOnFirstThread on macOS,
     // which CmlLib.Core adds by default for OSX.
-    private static readonly MArgument[] MacOsLegacyJvmArgs =
+    // In Apple Silicon mode the arm64 natives folder replaces CmlLib's x64 one, and the
+    // LWJGL 2.9.4 jars go in front of the classpath so they win over the profile's 2.9.x jars.
+    private static MArgument[] MacOsLegacyJvmArgs(AppleSiliconNatives.Result? arm64) =>
     [
         new("-Xdock:name=Meowcrafting"),
         new("-XX:+UnlockExperimentalVMOptions"),
@@ -33,9 +35,21 @@ public static class GameRunner
         new("-XX:MaxGCPauseMillis=50"),
         new("-XX:G1HeapRegionSize=16M"),
         new("-Dlog4j2.formatMsgNoLookups=true"),
-        new("-Djava.library.path=${natives_directory}"),
+        new(arm64 is null
+            ? "-Djava.library.path=${natives_directory}"
+            : "-Djava.library.path=" + arm64.NativesDirectory),
         new("-cp"),
-        new("${classpath}")
+        new(arm64 is null
+            ? "${classpath}"
+            : string.Join(':', arm64.ClasspathJars) + ":${classpath}")
+    ];
+
+    // Lines in the game's output that mean the arm64 natives or arm64 Java failed, not a mod.
+    private static readonly string[] NativeFailureMarkers =
+    [
+        "UnsatisfiedLinkError", "LWJGLException", "Pixel format not accelerated", "incompatible architecture",
+        "wrong architecture", "mach-o", "Could not initialize class org.lwjgl", "Library not loaded",
+        "A fatal error has been detected by the Java Runtime Environment", "hs_err_pid", "code signature"
     ];
 
     public static async Task RunAsync(
@@ -47,7 +61,8 @@ public static class GameRunner
         IProgress<LaunchProgress> progress,
         CancellationToken token,
         IReadOnlyList<string>? extraJvmArgs = null,
-        Action<GameExit>? onExit = null)
+        Action<GameExit>? onExit = null,
+        bool preferNativeArm64 = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(root);
         ArgumentException.ThrowIfNullOrWhiteSpace(gameDir);
@@ -63,16 +78,32 @@ public static class GameRunner
         Directory.CreateDirectory(fullRoot);
         Directory.CreateDirectory(fullGameDir);
 
-        var platform = Java8Runtime.DetectPlatform();
-        var rulesContext = Java8Runtime.CreateRulesContext(platform);
+        var platform = Java8Runtime.DetectPlatform(preferNativeArm64);
+        void ReportJava(string message, double? fraction) => ReportScaled(progress, message, fraction, 0.0, 0.25);
 
         // Phase 1: Ensure Java 8 runtime (0.00 -> 0.25)
-        var javaPath = await Java8Runtime.EnsureAsync(
-            fullRoot,
-            SharedHttpClient,
-            platform,
-            (message, fraction) => ReportScaled(progress, message, fraction, 0.0, 0.25),
-            token).ConfigureAwait(false);
+        string? javaPath = null;
+        AppleSiliconNatives.Result? arm64 = null;
+        if (platform.NativeArm64)
+        {
+            // Apple Silicon mode: arm64 Java + arm64 LWJGL. Any failure here falls back to Rosetta.
+            try
+            {
+                javaPath = await Java8Runtime.EnsureAsync(fullRoot, SharedHttpClient, platform, ReportJava, token).ConfigureAwait(false);
+                arm64 = await AppleSiliconNatives.EnsureAsync(fullRoot, SharedHttpClient, ReportJava, token).ConfigureAwait(false);
+                GameLog.Info("Apple Silicon mode: arm64 Java and LWJGL 2.9.4 natives.");
+            }
+            catch (Exception e) when (e is not OperationCanceledException)
+            {
+                GameLog.Info($"Apple Silicon mode unavailable, using Rosetta instead: {e.Message}");
+                platform = Java8Runtime.DetectPlatform(preferNativeArm64: false);
+                javaPath = null;
+                arm64 = null;
+            }
+        }
+
+        javaPath ??= await Java8Runtime.EnsureAsync(fullRoot, SharedHttpClient, platform, ReportJava, token).ConfigureAwait(false);
+        var rulesContext = Java8Runtime.CreateRulesContext(platform);
 
         token.ThrowIfCancellationRequested();
 
@@ -158,7 +189,8 @@ public static class GameRunner
             serverHost,
             serverPort,
             platform,
-            extraJvmArgs);
+            extraJvmArgs,
+            arm64);
 
         var process = launcher.BuildProcess(version, launchOption);
         process.StartInfo.WorkingDirectory = fullGameDir;
@@ -170,8 +202,18 @@ public static class GameRunner
         process.StartInfo.StandardErrorEncoding = System.Text.Encoding.UTF8;
         process.StartInfo.CreateNoWindow = true;
         process.EnableRaisingEvents = true;
-        process.OutputDataReceived += (_, e) => GameLog.Game(e.Data);
-        process.ErrorDataReceived += (_, e) => GameLog.Game(e.Data);
+        var nativeFailure = false;
+        void OnGameOutput(string? line)
+        {
+            GameLog.Game(line);
+            if (arm64 is not null && line is not null && !nativeFailure &&
+                NativeFailureMarkers.Any(m => line.Contains(m, StringComparison.OrdinalIgnoreCase)))
+            {
+                nativeFailure = true;
+            }
+        }
+        process.OutputDataReceived += (_, e) => OnGameOutput(e.Data);
+        process.ErrorDataReceived += (_, e) => OnGameOutput(e.Data);
         var startedAt = DateTime.Now;
         process.Exited += (_, _) =>
         {
@@ -186,7 +228,10 @@ public static class GameRunner
             }
             process.Dispose();
             ClearRunningGame(fullGameDir);
-            onExit?.Invoke(new GameExit(code, crash));
+            // Only blame Apple Silicon mode for a crash whose output points at natives or the JVM.
+            var arm64Failed = arm64 is not null && code != 0 && nativeFailure;
+            if (arm64Failed) GameLog.Info("The crash looks like an Apple Silicon mode problem.");
+            onExit?.Invoke(new GameExit(code, crash, arm64Failed));
         };
 
         token.ThrowIfCancellationRequested();
@@ -213,7 +258,7 @@ public static class GameRunner
         RecordRunningGame(fullGameDir, process);
         process.BeginOutputReadLine();
         process.BeginErrorReadLine();
-        GameLog.Info($"Minecraft started (Java {javaPath}, {maxRamMb} MB).");
+        GameLog.Info($"Minecraft started (Java {javaPath}, {maxRamMb} MB{(arm64 is not null ? ", Apple Silicon mode" : platform.RequiresRosetta ? ", Rosetta" : "")}).");
         Report(progress, "Minecraft started.", 1.0);
     }
 
@@ -309,7 +354,7 @@ public static class GameRunner
     {
         var parameters = MinecraftLauncherParameters.CreateDefault(mcPath, SharedHttpClient);
 
-        // We manage Java 8 ourselves via Java8Runtime (Adoptium Temurin x64, including Rosetta 2 support).
+        // We manage Java 8 ourselves via Java8Runtime (Temurin x64, or Azul Zulu arm64 on Apple Silicon).
         // Remove Mojang's JavaFileExtractor so CmlLib does not download a second legacy JRE.
         if (parameters.FileExtractors is not null)
         {
@@ -340,7 +385,8 @@ public static class GameRunner
         string? serverHost,
         int serverPort,
         Java8Runtime.PlatformInfo platform,
-        IReadOnlyList<string>? extraJvmArgs = null)
+        IReadOnlyList<string>? extraJvmArgs = null,
+        AppleSiliconNatives.Result? arm64 = null)
     {
         var option = new MLaunchOption
         {
@@ -373,7 +419,7 @@ public static class GameRunner
 
         if (OperatingSystem.IsMacOS() || platform.LauncherOsName == LauncherOSRule.OSX)
         {
-            option.JvmArgumentOverrides = MacOsLegacyJvmArgs;
+            option.JvmArgumentOverrides = MacOsLegacyJvmArgs(arm64);
         }
 
         return option;

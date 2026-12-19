@@ -70,7 +70,8 @@ public static class GameLog
 }
 
 /// <summary>How the game process ended.</summary>
-public sealed record GameExit(int ExitCode, string? CrashReportPath)
+/// <param name="AppleSiliconFailed">Apple Silicon mode was on and the crash output points at it.</param>
+public sealed record GameExit(int ExitCode, string? CrashReportPath, bool AppleSiliconFailed = false)
 {
     public bool Crashed => ExitCode != 0 || CrashReportPath is not null;
 }

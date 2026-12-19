@@ -382,6 +382,7 @@ public sealed class MainWindow : Window
             onLanguageChanged: SetLanguage,
             onMemoryChanged: mb => { _memoryMb = mb; _service.MemoryMb = mb; TrySave(); },
             onJvmArgsChanged: args => { _service.JvmArgs = args; TrySave(); },
+            onAppleSiliconChanged: on => { _service.AppleSiliconNative = on; TrySave(); },
             onOpenFolder: () => Try(_service.OpenFolder, Strings.ErrorPrefixFolder),
             onClosed: () => _settingsButton.Focus());
         root.Children.Add(_settings);
@@ -511,7 +512,7 @@ public sealed class MainWindow : Window
     private void OpenSettings()
     {
         ClearError();
-        _settings.Open(_russian, _memoryMb, _service.JvmArgs ?? string.Empty);
+        _settings.Open(_russian, _memoryMb, _service.JvmArgs ?? string.Empty, _service.AppleSiliconNative);
     }
 
     private void SetLanguage(bool russian)
@@ -738,7 +739,10 @@ public sealed class MainWindow : Window
         _statusPanel.IsVisible = false;
         _statusFor = null;
         int code = exit.ExitCode;
-        ShowError(Strings.GameCrashed, ru => Strings.GameCrashedDetail(code, ru));
+        if (exit.AppleSiliconFailed)
+            ShowError(Strings.AppleSiliconFailed, Strings.AppleSiliconFailedDetail);
+        else
+            ShowError(Strings.GameCrashed, ru => Strings.GameCrashedDetail(code, ru));
     }
 
     private void RenderError()
