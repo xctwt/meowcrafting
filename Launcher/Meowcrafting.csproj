@@ -7,7 +7,14 @@
     <AssemblyName>Meowcrafting</AssemblyName>
     <ApplicationIcon>Assets/Meowcrafting.ico</ApplicationIcon>
     <Product>Meowcrafting</Product>
-    <Version>1.1.0</Version>
+    <AssemblyTitle>Meowcrafting</AssemblyTitle>
+    <Description>Meowcrafting 7 launcher</Description>
+    <Company>NU Japanese Club</Company>
+    <Authors>NU Japanese Club</Authors>
+    <Copyright>© 2026 NU Japanese Club</Copyright>
+    <NeutralLanguage>en</NeutralLanguage>
+    <Version>1.1.1</Version>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <DebugType>embedded</DebugType>
     <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
     <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
