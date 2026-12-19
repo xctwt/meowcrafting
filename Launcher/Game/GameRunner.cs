@@ -185,6 +185,7 @@ public static class GameRunner
                 try { GameLog.Add(File.ReadAllText(crash)); } catch (IOException) { }
             }
             process.Dispose();
+            ClearRunningGame(fullGameDir);
             onExit?.Invoke(new GameExit(code, crash));
         };
 
@@ -209,10 +210,52 @@ public static class GameRunner
             throw new InvalidOperationException("Failed to start the Minecraft process.");
         }
 
+        RecordRunningGame(fullGameDir, process);
         process.BeginOutputReadLine();
         process.BeginErrorReadLine();
         GameLog.Info($"Minecraft started (Java {javaPath}, {maxRamMb} MB).");
         Report(progress, "Minecraft started.", 1.0);
+    }
+
+    // ── one game at a time ──────────────────────────────────────────────────
+    // The running game's PID and start time are kept in the game folder, so any launcher
+    // instance (or a restarted one) can tell that Minecraft is still running there.
+    private static string RunningFile(string gameDir) => Path.Combine(gameDir, ".meowcrafting", "game.pid");
+
+    private static void RecordRunningGame(string gameDir, System.Diagnostics.Process process)
+    {
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(RunningFile(gameDir))!);
+            File.WriteAllText(RunningFile(gameDir), $"{process.Id}\n{process.StartTime.ToUniversalTime().Ticks}");
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException) { }
+    }
+
+    private static void ClearRunningGame(string gameDir)
+    {
+        try { File.Delete(RunningFile(gameDir)); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+    }
+
+    /// <summary>True if a Minecraft started by this launcher is still running from this game folder.</summary>
+    public static bool IsGameRunning(string gameDir)
+    {
+        try
+        {
+            var path = RunningFile(Path.GetFullPath(gameDir));
+            if (!File.Exists(path)) return false;
+            var parts = File.ReadAllText(path).Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            if (parts.Length < 2 || !int.TryParse(parts[0], out int pid) || !long.TryParse(parts[1], out long ticks)) return false;
+            using var p = System.Diagnostics.Process.GetProcessById(pid);
+            if (p.HasExited) return false;
+            // Guard against PID reuse: the start time must match.
+            return Math.Abs(p.StartTime.ToUniversalTime().Ticks - ticks) < TimeSpan.TicksPerSecond;
+        }
+        catch (Exception e) when (e is ArgumentException or InvalidOperationException or IOException
+            or UnauthorizedAccessException or System.ComponentModel.Win32Exception or NotSupportedException)
+        {
+            return false;
+        }
     }
 
     private static string? FindCrashReport(string gameDir, DateTime since)

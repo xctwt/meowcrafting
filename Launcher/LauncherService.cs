@@ -173,6 +173,13 @@ public sealed partial class LauncherService
         var gameDir = GameDirOf(root);
         Directory.CreateDirectory(gameDir);
 
+        // One game at a time, even across launcher windows or restarts. Checked before the
+        // modpack update so files are never replaced under a running game.
+        if (GameRunner.IsGameRunning(gameDir))
+            throw new InvalidOperationException(Russian
+                ? "Minecraft уже запущен. Закройте его, прежде чем запускать снова."
+                : "Minecraft is already running. Close it before starting it again.");
+
         // Sign in first, so a failed login doesn't cost the player a 600 MB download.
         MSession session;
         if (UseMicrosoft)
@@ -235,6 +242,13 @@ public sealed partial class LauncherService
         int memory = MemoryMb > 0 ? MemoryMb : AutoMemoryMb();
         await GameRunner.RunAsync(root, gameDir, memory, _channel.Server, session, new Scaled(progress, 0.5, 1.0), token,
             SplitArgs(JvmArgs), onGameExit);
+    }
+
+    /// <summary>True while a Minecraft started from this install is running (any launcher instance).</summary>
+    public bool IsGameRunning()
+    {
+        try { return GameRunner.IsGameRunning(GameDirOf(EnsureInstallDir())); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException) { return false; }
     }
 
     /// <summary>Name of the signed-in Microsoft account, or null.</summary>

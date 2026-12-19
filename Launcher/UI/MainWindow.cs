@@ -56,6 +56,7 @@ public sealed class MainWindow : Window
     private bool _useMicrosoft;
     private int _memoryMb;
     private bool _isLaunching;
+    private bool _gameRunning;
     private bool _isCancelling;
     private CancellationTokenSource? _launchCts;
     private Func<bool, string>? _errorTitleFor;
@@ -349,6 +350,34 @@ public sealed class MainWindow : Window
 
         UpdateAccountUi();
         ApplyLocalization();
+
+        // Notice a game that is still running from an earlier launcher session, and when it closes.
+        var gameWatch = new Avalonia.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
+        gameWatch.Tick += (_, _) => RefreshGameRunning();
+        gameWatch.Start();
+        Closed += (_, _) => gameWatch.Stop();
+        RefreshGameRunning();
+    }
+
+    private void RefreshGameRunning()
+    {
+        if (_isLaunching) return;
+        bool running = _service.IsGameRunning();
+        if (running == _gameRunning) return;
+        _gameRunning = running;
+        if (running) SetStatus(Strings.GameRunningStatus, null);
+        else if (_statusFor == Strings.GameRunningStatus) { _statusPanel.IsVisible = false; _statusFor = null; }
+        _progressBar.IsVisible = false;
+        SetIdle(true);
+    }
+
+    /// <summary>Brings the window forward when the launcher is opened a second time.</summary>
+    public void BringToFront()
+    {
+        if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
+        Activate();
+        Topmost = true;
+        Topmost = false;
     }
 
     private void ApplyBackdropFallback()
@@ -473,7 +502,7 @@ public sealed class MainWindow : Window
         _nicknameInput.Watermark = Strings.NicknamePlaceholder(_russian);
         UpdateAccountUi();
         if (_signInPanel.IsVisible) _signInLink.Content = Strings.OpenSignInPage(_russian);
-        _playButton.Content = Strings.Play(_russian);
+        _playButton.Content = _gameRunning ? Strings.Running(_russian) : Strings.Play(_russian);
         _cancelButton.Content = Strings.Cancel(_russian);
         if (_statusFor != null) _statusText.Text = _statusFor(_russian);
         if (_errorBar.IsVisible) RenderError();
@@ -490,7 +519,7 @@ public sealed class MainWindow : Window
 
     private async Task StartLaunchAsync()
     {
-        if (_isLaunching) return;
+        if (_isLaunching || _gameRunning) return;
         ClearError();
         if (!_useMicrosoft && string.IsNullOrWhiteSpace(_nicknameInput.Text))
         {
@@ -521,10 +550,17 @@ public sealed class MainWindow : Window
             if (p.SignedInAs is { } account) ShowAccount(account);
         });
 
+        bool exited = false;
         try
         {
             await _service.PlayAsync(progress, cts.Token, exit =>
-                Avalonia.Threading.Dispatcher.UIThread.Post(() => OnGameExited(exit)));
+                Avalonia.Threading.Dispatcher.UIThread.Post(() => { exited = true; OnGameExited(exit); }));
+            // Play stays locked until Minecraft exits; its window takes a while to appear.
+            if (!exited)
+            {
+                _gameRunning = true;
+                SetStatus(Strings.GameRunningStatus, null);
+            }
             _progressBar.IsVisible = false;
         }
         catch (OperationCanceledException)
@@ -573,6 +609,8 @@ public sealed class MainWindow : Window
     private void SetIdle(bool idle)
     {
         _playButton.IsVisible = idle;
+        _playButton.IsEnabled = idle && !_gameRunning;
+        _playButton.Content = _gameRunning ? Strings.Running(_russian) : Strings.Play(_russian);
         _cancelButton.IsVisible = !idle;
         _cancelButton.IsEnabled = !idle;
         _accountSwitch.IsEnabled = idle;
@@ -599,6 +637,8 @@ public sealed class MainWindow : Window
 
     private void OnGameExited(GameExit exit)
     {
+        _gameRunning = false;
+        if (!_isLaunching) SetIdle(true);
         if (!exit.Crashed)
         {
             if (!_isLaunching) { _statusPanel.IsVisible = false; _statusFor = null; }

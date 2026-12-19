@@ -28,6 +28,8 @@ internal static class Strings
     public static string CodeCopied(bool ru) => ru ? "Код скопирован" : "Code copied";
 
     public static string Play(bool ru) => ru ? "Играть" : "Play";
+    public static string Running(bool ru) => ru ? "Игра запущена" : "Running";
+    public static string GameRunningStatus(bool ru) => ru ? "Minecraft запущен" : "Minecraft is running";
     public static string Cancel(bool ru) => ru ? "Отмена" : "Cancel";
     public static string Cancelling(bool ru) => ru ? "Отмена запуска..." : "Cancelling launch...";
     public static string LaunchingStatus(bool ru) => ru ? "Подготовка игры..." : "Preparing launch...";
