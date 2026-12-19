@@ -3,6 +3,7 @@ namespace Meowcrafting;
 internal static class Strings
 {
     public static string WindowTitle(bool ru) => "Meowcrafting";
+    public static string Rules(bool ru) => ru ? "Правила" : "Rules";
 
     public static string OfflineTab(bool ru) => ru ? "Ник" : "Nickname";
     public static string MicrosoftTab(bool ru) => "Microsoft";

@@ -58,7 +58,7 @@ internal sealed class SettingsOverlay : Grid
             Margin = new Thickness(0, 12),
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center,
-            Background = UiTheme.Brush(Color.FromArgb(250, 16, 22, 36)),
+            Background = UiTheme.Brush(Color.FromRgb(18, 20, 27)),
             CornerRadius = new CornerRadius(0),
             Padding = new Thickness(20, 14, 14, 18),
         };

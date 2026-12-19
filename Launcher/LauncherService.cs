@@ -121,6 +121,15 @@ public sealed partial class LauncherService
 
     private static string GameDirOf(string root) => Path.Combine(root, "game");
 
+    public static void OpenUrl(string url)
+    {
+        if (OperatingSystem.IsWindows())
+            Process.Start(new ProcessStartInfo(url) { UseShellExecute = true })?.Dispose();
+        else
+            Process.Start(new ProcessStartInfo(OperatingSystem.IsMacOS() ? "open" : "xdg-open", url)
+                { UseShellExecute = false })?.Dispose();
+    }
+
     public void OpenFolder()
     {
         var root = EnsureInstallDir();

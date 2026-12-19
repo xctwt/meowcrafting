@@ -16,6 +16,9 @@ internal sealed class SnowfallOverlay : Control
     private const int FlakeCount = 74;
     private const int StarCount = 12;
 
+    /// <summary>Lantern halos and stars tuned to the old background picture; off by default.</summary>
+    public bool DrawScenery { get; set; }
+
     private struct Flake
     {
         public double X;        // normalized 0..1
@@ -205,6 +208,9 @@ internal sealed class SnowfallOverlay : Control
         var h = Bounds.Height;
         if (w <= 0 || h <= 0) return;
 
+        // Snow only: the lantern halos and stars belonged to the old background picture.
+        if (DrawScenery)
+        {
         // 1. Gentle warm pulsing lantern halos over winter-dusk.png landmarks
         var pulseA = 0.65 + 0.35 * Math.Sin(_elapsed * 2.1);
         var pulseB = 0.60 + 0.40 * Math.Sin(_elapsed * 2.7 + 1.4);
@@ -243,6 +249,8 @@ internal sealed class SnowfallOverlay : Control
                     }
                 }
             }
+        }
+
         }
 
         // 3. Crisp integer-snapped layered pixel snowfall

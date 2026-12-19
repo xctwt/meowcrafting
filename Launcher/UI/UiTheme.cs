@@ -27,7 +27,7 @@ internal static class UiTheme
 
     public static readonly Color BorderSubtle = Color.FromArgb(145, 88, 114, 156);
     public static readonly Color BorderLight = Color.FromArgb(190, 138, 166, 210);
-    public static readonly Color InputBg = Color.FromArgb(232, 8, 14, 28);
+    public static readonly Color InputBg = Color.FromRgb(24, 27, 35);
 
     // Lantern crimson (matches "MEOWCRAFTING" 3D letters)
     public static readonly Color CrimsonTop = Color.FromRgb(210, 66, 56);
@@ -227,13 +227,13 @@ internal static class UiTheme
 
         var tbHover = new Style(x => x.OfType<TextBox>().Class("pixel-input").Class(":pointerover")
             .Template().OfType<Border>().Name("PART_BorderElement"));
-        tbHover.Setters.Add(new Setter(Border.BackgroundProperty, Brush(Color.FromArgb(245, 12, 20, 38))));
+        tbHover.Setters.Add(new Setter(Border.BackgroundProperty, Brush(Color.FromRgb(30, 34, 43))));
         tbHover.Setters.Add(new Setter(Border.BorderBrushProperty, Brush(BorderLight)));
         window.Styles.Add(tbHover);
 
         var tbFocus = new Style(x => x.OfType<TextBox>().Class("pixel-input").Class(":focus")
             .Template().OfType<Border>().Name("PART_BorderElement"));
-        tbFocus.Setters.Add(new Setter(Border.BackgroundProperty, Brush(Color.FromArgb(250, 12, 20, 38))));
+        tbFocus.Setters.Add(new Setter(Border.BackgroundProperty, Brush(Color.FromRgb(30, 34, 43))));
         tbFocus.Setters.Add(new Setter(Border.BorderBrushProperty, Brush(Color.FromArgb(0, 0, 0, 0))));
         window.Styles.Add(tbFocus);
     }
@@ -252,7 +252,7 @@ internal static class UiTheme
         }
         return new Border
         {
-            Background = Brush(Color.FromArgb(150, 6, 10, 20)),
+            Background = Brush(Color.FromRgb(24, 27, 35)),
             CornerRadius = new CornerRadius(0),
             Padding = new Thickness(2),
             Child = grid,

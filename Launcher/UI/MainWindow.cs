@@ -21,8 +21,6 @@ public sealed class MainWindow : Window
     private readonly LauncherService _service;
 
     // Media resources disposed cleanly when window closes
-    private readonly Bitmap? _backgroundBitmap;
-    private readonly Bitmap? _logoBitmap;
     private readonly Bitmap? _catIconBitmap;
 
     // Interactive controls
@@ -48,6 +46,14 @@ public sealed class MainWindow : Window
     private readonly TextBlock _percentText;
     private readonly Button _ramBadgeButton;
     private StackPanel _statusPanel = null!;
+    private Button _rulesButton = null!;
+    private const string RulesUrl = "https://docs.google.com/document/d/1jZVKZDlldJSzJ_mmECzVlLktea3Y4s1zTH6or4UlGeM";
+
+    private void OpenRules()
+    {
+        try { LauncherService.OpenUrl(RulesUrl); }
+        catch (Exception ex) { ShowError(ErrorKind.FolderFailed, ExtractMessage(ex)); }
+    }
     private readonly PixelProgressBar _progressBar;
 
     private readonly Button _playButton;
@@ -102,12 +108,10 @@ public sealed class MainWindow : Window
         MinHeight = 340;
         CanResize = true;
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
-        Background = UiTheme.Brush(UiTheme.DeepNight);
+        Background = UiTheme.Brush(Color.FromRgb(13, 15, 21));
         FontFamily = UiTheme.UiFont;
 
         // Load embedded assets safely
-        _backgroundBitmap = UiTheme.LoadBitmap("winter-dusk.png");
-        _logoBitmap = UiTheme.LoadBitmap("logo.png");
         _catIconBitmap = UiTheme.LoadBitmap("cat-icon.png");
 
         if (_catIconBitmap != null)
@@ -118,54 +122,6 @@ public sealed class MainWindow : Window
         UiTheme.AddActiveTextStyles(this);
 
         var root = new Grid();
-
-        // ─────────────────────────────────────────────────────────────────
-        // Layer 0: Custom pixel-art winter dusk landscape (nearest-neighbor)
-        // ─────────────────────────────────────────────────────────────────
-        if (_backgroundBitmap != null)
-        {
-            var bgImage = new Image
-            {
-                Source = _backgroundBitmap,
-                Stretch = Stretch.UniformToFill,
-                HorizontalAlignment = HorizontalAlignment.Stretch,
-                VerticalAlignment = VerticalAlignment.Stretch,
-                IsHitTestVisible = false,
-            };
-            RenderOptions.SetBitmapInterpolationMode(bgImage, BitmapInterpolationMode.None);
-            root.Children.Add(bgImage);
-        }
-        else
-        {
-            // Fallback winter twilight gradient if resources are not embedded (e.g. stub host)
-            root.Children.Add(new Border
-            {
-                Background = UiTheme.VerticalGradient(
-                    Color.FromRgb(10, 16, 36),
-                    Color.FromRgb(42, 46, 80)),
-                IsHitTestVisible = false,
-            });
-        }
-
-        // ─────────────────────────────────────────────────────────────────
-        // Layer 1: Subtle dusk readability vignette (keeps logo & dock crisp)
-        // ─────────────────────────────────────────────────────────────────
-        root.Children.Add(new Border
-        {
-            IsHitTestVisible = false,
-            Background = new LinearGradientBrush
-            {
-                StartPoint = new RelativePoint(0, 0, RelativeUnit.Relative),
-                EndPoint = new RelativePoint(0, 1, RelativeUnit.Relative),
-                GradientStops =
-                {
-                    new GradientStop(Color.FromArgb(72, 6, 10, 22), 0.00),
-                    new GradientStop(Color.FromArgb(14, 10, 16, 32), 0.25),
-                    new GradientStop(Color.FromArgb(0, 10, 16, 32), 0.58),
-                    new GradientStop(Color.FromArgb(128, 6, 10, 22), 1.00),
-                }
-            }
-        });
 
         // ─────────────────────────────────────────────────────────────────
         // Layer 2: Animated pixel snowfall + twinkling stars + lantern glow
@@ -181,43 +137,46 @@ public sealed class MainWindow : Window
             RowDefinitions = new RowDefinitions("Auto,*,Auto,Auto"),
         };
 
-        // ── Row 0: settings gear only ────────────────────────────────────
+        // ── Row 0: name on the left, Rules + settings on the right ────────
+        var topBar = new Grid
+        {
+            ColumnDefinitions = new ColumnDefinitions("*,Auto,Auto"),
+            Margin = new Thickness(28, 22, 16, 0),
+        };
+        topBar.Children.Add(new TextBlock
+        {
+            Text = "Meowcrafting",
+            FontSize = 30,
+            FontWeight = FontWeight.Bold,
+            Foreground = UiTheme.Brush(UiTheme.TextPrimary),
+            VerticalAlignment = VerticalAlignment.Center,
+        });
+
+        _rulesButton = UiTheme.CreateStyledButton("link-btn", new Thickness(8, 6), 12.5, FontWeight.Normal, UiTheme.TextSecondary,
+            vAlign: VerticalAlignment.Center);
+        _rulesButton.Click += (_, _) => OpenRules();
+        Grid.SetColumn(_rulesButton, 1);
+        topBar.Children.Add(_rulesButton);
+
         _langToggleButton = UiTheme.CreateStyledButton("icon-btn", new Thickness(6, 4), 11, FontWeight.SemiBold, UiTheme.TextSecondary);
         _langToggleButton.Click += (_, _) => SetLanguage(!_russian); // language lives in Settings; kept for state sync
 
         _settingsButton = UiTheme.CreateStyledButton("icon-btn", new Thickness(7, 6), 12, FontWeight.Normal, UiTheme.TextSecondary,
-            hAlign: HorizontalAlignment.Right);
+            vAlign: VerticalAlignment.Center);
         _settingsButton.Content = BuildGearIcon();
-        _settingsButton.Margin = new Thickness(0, 10, 12, 0);
         _settingsButton.Click += (_, _) => OpenSettings();
-        Grid.SetRow(_settingsButton, 0);
-        layout.Children.Add(_settingsButton);
-
-        // ── Row 1: logo ──────────────────────────────────────────────────
-        if (_logoBitmap != null)
-        {
-            var logoImage = new Image
-            {
-                Source = _logoBitmap,
-                Stretch = Stretch.Uniform,
-                MaxWidth = 540,
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(28, -18, 28, 0),
-                IsHitTestVisible = false,
-            };
-            RenderOptions.SetBitmapInterpolationMode(logoImage, BitmapInterpolationMode.HighQuality);
-            Grid.SetRow(logoImage, 1);
-            layout.Children.Add(logoImage);
-        }
+        Grid.SetColumn(_settingsButton, 2);
+        topBar.Children.Add(_settingsButton);
+        Grid.SetRow(topBar, 0);
+        layout.Children.Add(topBar);
 
         // ── Row 2: error toast (only on error) ───────────────────────────
         _errorBanner = new Border
         {
             IsVisible = false,
-            Margin = new Thickness(0, 0, 0, 10),
+            Margin = new Thickness(28, 0, 28, 10),
             MaxWidth = 460,
-            HorizontalAlignment = HorizontalAlignment.Stretch,
+            HorizontalAlignment = HorizontalAlignment.Left,
             Background = UiTheme.Brush(UiTheme.ErrorBg),
             CornerRadius = new CornerRadius(0),
             Padding = new Thickness(12, 8, 6, 8),
@@ -255,9 +214,9 @@ public sealed class MainWindow : Window
         var bottom = new StackPanel
         {
             Spacing = 8,
-            MaxWidth = 460,
-            Margin = new Thickness(24, 0, 24, 18),
-            HorizontalAlignment = HorizontalAlignment.Stretch,
+            Width = 440,
+            Margin = new Thickness(28, 0, 28, 26),
+            HorizontalAlignment = HorizontalAlignment.Left,
         };
 
         // Status + progress: visible only while launching.
@@ -424,8 +383,6 @@ public sealed class MainWindow : Window
             // Ignore disposal races on shutdown
         }
 
-        _backgroundBitmap?.Dispose();
-        _logoBitmap?.Dispose();
         _catIconBitmap?.Dispose();
     }
 
@@ -648,6 +605,7 @@ public sealed class MainWindow : Window
         _langToggleButton.Content = _russian ? "RU" : "EN";
         ToolTip.SetTip(_langToggleButton, Strings.LangSwitchTooltip(_russian));
         ToolTip.SetTip(_settingsButton, Strings.SettingsButtonTooltip(_russian));
+        _rulesButton.Content = Strings.Rules(_russian);
 
         _offlineTabButton.Content = Strings.OfflineTab(_russian);
         _microsoftTabButton.Content = Strings.MicrosoftTab(_russian);
