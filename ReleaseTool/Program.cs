@@ -44,6 +44,8 @@ internal static class Program
         string? version = null;
         string? keyPath = null;
         string? overlayDir = null;
+        string? launcherDir = null;
+        string? launcherVersion = null;
         string packId = "meowcrafting-7";
         string channel = "stable";
         long? sequence = null;
@@ -77,6 +79,12 @@ internal static class Program
                     break;
                 case "--overlay":
                     overlayDir = RequireValue(args, ref i, arg);
+                    break;
+                case "--launcher-dir":
+                    launcherDir = RequireValue(args, ref i, arg);
+                    break;
+                case "--launcher-version":
+                    launcherVersion = RequireValue(args, ref i, arg);
                     break;
                 case "--pack-id":
                     packId = RequireValue(args, ref i, arg);
@@ -162,6 +170,8 @@ internal static class Program
             Version = version,
             KeyPath = keyPath,
             OverlayDir = overlayDir,
+            LauncherDir = launcherDir,
+            LauncherVersion = launcherVersion,
             PackId = packId,
             Channel = channel,
             Sequence = sequence,
@@ -186,9 +196,14 @@ internal static class Program
         Console.WriteLine($"  Files:        {result.TotalFiles} ({result.ManagedFiles} managed, {result.SeedFiles} seed)");
         Console.WriteLine($"  Overlay:      {result.OverlayFilesApplied} file(s) applied");
         Console.WriteLine($"  Skipped:      {result.SkippedProtectedFiles} protected, {result.SkippedExcludedFiles} excluded");
+        if (result.LauncherVersion != null)
+        {
+            Console.WriteLine($"  Launcher:     v{result.LauncherVersion} ({string.Join(", ", result.LauncherRids)})");
+        }
+
         if (result.GitHubMode)
         {
-            int totalAssets = 1 + result.BundlesCreated + result.LargeAssets;
+            int totalAssets = 1 + result.BundlesCreated + result.LargeAssets + result.LauncherBuilds;
             Console.WriteLine($"  Layout:       github (flat assets)");
             Console.WriteLine($"  Bundles:      {result.BundlesCreated} ({result.BundledUniqueObjects} unique small object(s))");
             Console.WriteLine($"  Large assets: {result.LargeAssets}");
@@ -249,6 +264,11 @@ internal static class Program
         Console.WriteLine($"  Key ID:       {keyId}");
         Console.WriteLine($"  Published:    {manifest.PublishedAt:O}");
         Console.WriteLine($"  Files:        {manifest.Files.Count}");
+        if (manifest.Launcher != null)
+        {
+            Console.WriteLine($"  Launcher:     v{manifest.Launcher.Version} ({string.Join(", ", manifest.Launcher.Builds.ConvertAll(b => b.Rid))})");
+        }
+
         if (checkObjects)
         {
             Console.WriteLine($"  Objects OK:   {objectsChecked}");
@@ -290,6 +310,9 @@ internal static class Program
               --version <ver>           Release version string (e.g. 7.12.1)
               --key <path>              ECDSA P-256 private key PEM (MUST be outside --output)
               --overlay <dir>           Optional folder overlaid on top of ZIP (overrides matching paths)
+              --launcher-dir <dir>      Optional dotnet publish root containing <rid>/Meowcrafting[.exe]
+                                        (win-x64, linux-x64, osx-x64; missing RIDs skipped, >= 1 required)
+              --launcher-version <ver>  Launcher version MAJOR.MINOR.PATCH (required with --launcher-dir)
               --pack-id <id>            Pack identifier (default: meowcrafting-7)
               --channel <name>          Channel label in manifest (default: stable)
               --sequence <int64>        Monotonic release sequence (default: auto UTC epoch / prev+1)

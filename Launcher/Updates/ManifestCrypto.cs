@@ -2,6 +2,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Security.Cryptography;
 using System.Text;
@@ -14,8 +15,16 @@ internal static class ManifestCrypto
     public const int MaxEnvelopeBytes = 24 * 1024 * 1024;
     public const int MaxPayloadBytes = 16 * 1024 * 1024;
     public const long MaxBundleBytes = 512L * 1024 * 1024;
+    public const long MaxLauncherBytes = 512L * 1024 * 1024;
     public const int ExpectedP256SignatureLength = 64;
     private const string NistP256Oid = "1.2.840.10045.3.1.7";
+
+    private static readonly HashSet<string> AllowedLauncherRids = new(StringComparer.Ordinal)
+    {
+        "win-x64",
+        "linux-x64",
+        "osx-x64"
+    };
 
     private static readonly byte[] DomainSeparator = Encoding.UTF8.GetBytes("Meowcrafting.PackManifest.v1\n");
 
@@ -297,6 +306,137 @@ internal static class ManifestCrypto
         }
 
         SafePaths.ValidateNoPathCollisions(validatedPaths);
+
+        if (manifest.Launcher != null)
+        {
+            ValidateLauncherRelease(manifest.Launcher);
+        }
+    }
+
+    public static bool IsValidLauncherVersion(string? version)
+    {
+        if (string.IsNullOrWhiteSpace(version))
+        {
+            return false;
+        }
+
+        string[] parts = version.Split('.');
+        if (parts.Length != 3)
+        {
+            return false;
+        }
+
+        foreach (string part in parts)
+        {
+            if (part.Length == 0 || !AllAsciiDigits(part))
+            {
+                return false;
+            }
+
+            if (!int.TryParse(part, NumberStyles.None, CultureInfo.InvariantCulture, out _))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool AllAsciiDigits(string value)
+    {
+        foreach (char c in value)
+        {
+            if (c < '0' || c > '9')
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static void ValidateLauncherRelease(LauncherRelease launcher)
+    {
+        if (!IsValidLauncherVersion(launcher.Version))
+        {
+            throw new InvalidDataException($"Manifest launcher version must be MAJOR.MINOR.PATCH digits (got '{launcher.Version}').");
+        }
+
+        if (launcher.Builds == null || launcher.Builds.Count == 0)
+        {
+            throw new InvalidDataException("Manifest launcher section must contain at least one build.");
+        }
+
+        var seenRids = new HashSet<string>(StringComparer.Ordinal);
+        foreach (LauncherBuild build in launcher.Builds)
+        {
+            if (build == null)
+            {
+                throw new InvalidDataException("Manifest launcher builds list contains a null entry.");
+            }
+
+            if (string.IsNullOrWhiteSpace(build.Rid) || !AllowedLauncherRids.Contains(build.Rid))
+            {
+                throw new InvalidDataException(
+                    $"Manifest launcher build has unsupported rid '{build.Rid}' (allowed: win-x64, linux-x64, osx-x64).");
+            }
+
+            if (!seenRids.Add(build.Rid))
+            {
+                throw new InvalidDataException($"Manifest launcher builds list contains duplicate rid '{build.Rid}'.");
+            }
+
+            ValidateLauncherBuildUrl(build.Url, build.Rid);
+
+            if (!Hashing.IsValidSha256Hex(build.Sha256))
+            {
+                throw new InvalidDataException(
+                    $"Manifest launcher build '{build.Rid}' has invalid sha256 '{build.Sha256}' (expected 64 hex characters).");
+            }
+
+            build.Sha256 = build.Sha256.ToLowerInvariant();
+
+            if (build.Size <= 0 || build.Size > MaxLauncherBytes)
+            {
+                throw new InvalidDataException(
+                    $"Manifest launcher build '{build.Rid}' size {build.Size} is out of bounds (1..{MaxLauncherBytes}).");
+            }
+        }
+    }
+
+    private static void ValidateLauncherBuildUrl(string? url, string rid)
+    {
+        if (string.IsNullOrWhiteSpace(url))
+        {
+            throw new InvalidDataException($"Manifest launcher build '{rid}' is missing url.");
+        }
+
+        if (url.Contains('/') || url.Contains('\\'))
+        {
+            throw new InvalidDataException(
+                $"Manifest launcher build '{rid}' url must be a single file name without path separators: '{url}'.");
+        }
+
+        if (url.Contains("..", StringComparison.Ordinal))
+        {
+            throw new InvalidDataException(
+                $"Manifest launcher build '{rid}' url must not contain '..': '{url}'.");
+        }
+
+        if (url.Contains(':') || Uri.TryCreate(url, UriKind.Absolute, out _))
+        {
+            throw new InvalidDataException(
+                $"Manifest launcher build '{rid}' url must be a relative file name without a URI scheme: '{url}'.");
+        }
+
+        try
+        {
+            SafePaths.ValidateManifestRelativePath(url);
+        }
+        catch (InvalidDataException ex)
+        {
+            throw new InvalidDataException($"Manifest launcher build '{rid}' has invalid url '{url}': {ex.Message}", ex);
+        }
     }
 
     private static string ValidateBundleId(string? rawId)

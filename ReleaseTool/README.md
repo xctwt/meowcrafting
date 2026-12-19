@@ -32,12 +32,37 @@ Useful optional flags:
 - `--base-url <https://...>` (default: omitted so asset URLs are relative, which works for both HTTPS and `file://`)
 - `--manifest-name <name>` (default: `manifest.json`)
 - `--github` (emit flat assets adjacent to the manifest for GitHub Releases: deterministic ZIP bundle(s) for small files plus `obj-<sha256>` for each large unique object)
+- `--launcher-dir <dir>` (optional folder holding `dotnet publish` outputs: `win-x64/Meowcrafting.exe`, `linux-x64/Meowcrafting`, `osx-x64/Meowcrafting`; missing RIDs are skipped, at least one must exist)
+- `--launcher-version <x.y.z>` (launcher version as `MAJOR.MINOR.PATCH` digits; required when `--launcher-dir` is given and vice versa)
 - `--small-file-threshold <bytes>` (default: `524288`, i.e. 512 KiB; only used with `--github`)
 - `--max-bundle-bytes <bytes>` (default: `134217728`, i.e. 128 MiB; caps each bundle asset size in `--github` mode)
 - `--strip-top-level` (strips a single shared wrapper folder in the ZIP if present)
 - `--seed <rel-path>` (repeatable; mark an extra file as seed-only)
 - `--exclude <path-or-prefix/>` (repeatable; omit entries from publishing)
 - `--dry-run` (validate and print summary without writing files)
+
+### Publish with launcher binaries (self-update)
+
+Publish the launcher for each target RID (`win-x64`, `linux-x64`, `osx-x64`), then pass `--launcher-dir` and `--launcher-version` to `ReleaseTool`:
+
+```powershell
+foreach ($rid in "win-x64", "linux-x64", "osx-x64") {
+  dotnet publish Launcher -c Release -r $rid --self-contained `
+    -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
+    -p:Version=1.2.3 -o "Packaging/publish/$rid"
+}
+
+dotnet run --project ReleaseTool -- publish `
+  --zip "$env:USERPROFILE\Downloads\Meowcrafting 7 v7.12 (Legacy Launcher).zip" `
+  --output "C:\path\to\github-release" `
+  --version "7.12.1" `
+  --key "C:\keys\meowcrafting-private.pem" `
+  --github `
+  --launcher-dir "Packaging/publish" `
+  --launcher-version "1.2.3"
+```
+
+Each present binary is copied flat next to `manifest.json` as `launcher-win-x64.exe`, `launcher-linux-x64`, or `launcher-osx-x64`, and recorded in the signed `launcher` section (`version`, `builds[].rid`, relative `url`, lowercase hex `sha256`, and `size`, max 512 MiB per binary). Because `launcher.builds[].url` must be a single relative filename segment (no `/`, `\`, `..`, or URI scheme), `--base-url` is not applied to launcher asset URLs. Launcher assets are included in GitHub Releases asset count/size checks, and any unreferenced `launcher-*` files in the output folder (including when rerunning without `--launcher-dir`) are removed automatically. `verify --check-objects` verifies local launcher binaries against the signed manifest.
 
 ### Publish for GitHub Releases (flat assets)
 
@@ -87,9 +112,10 @@ Default mode (unchanged):
 
 ```text
 <output>/
-  manifest.json            # Signed ManifestEnvelope JSON (with optional bundles[])
+  manifest.json            # Signed ManifestEnvelope JSON (with optional bundles[] and launcher)
   small-files.zip          # Or small-files-001.zip, small-files-002.zip, ... if capped
   obj-<sha256>             # One flat asset per unique large object (>= threshold)
+  launcher-<rid>[.exe]     # Optional self-update binaries (launcher-win-x64.exe, launcher-linux-x64, launcher-osx-x64)
 ```
 
 In `--github` mode, each bundle ZIP stores entries flat under their lowercase `<sha256>` name with a fixed DOS timestamp (`1980-01-01T00:00:00Z`) and deterministic ordering. The signed `PackManifest` includes an optional `bundles` array (`id`, `sha256`, `size`, `url`), and bundled `files` entries carry `"bundle": "<id>"`. When `--github` is not used, `bundles` and `bundle` are omitted.
@@ -136,9 +162,22 @@ UTF8("Meowcrafting.PackManifest.v1\n") || decodedPayloadBytes
       "url": "objects/cd/<sha256>",
       "policy": "seed"
     }
-  ]
+  ],
+  "launcher": {
+    "version": "1.2.3",
+    "builds": [
+      {
+        "rid": "win-x64",
+        "url": "launcher-win-x64.exe",
+        "sha256": "<64 lowercase hex chars>",
+        "size": 12345678
+      }
+    ]
+  }
 }
 ```
+
+`launcher` is omitted when `--launcher-dir` is not supplied.
 
 ## File policies & user-data protection
 

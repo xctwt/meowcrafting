@@ -23,16 +23,25 @@ Builds for Windows, macOS (Intel and Apple Silicon via Rosetta) and Linux.
 
 ## Publishing a modpack update
 
+To include self-update launcher binaries, publish the launcher for each RID first, then pass `--launcher-dir` and `--launcher-version` to `ReleaseTool`:
+
 ```powershell
+foreach ($rid in "win-x64", "linux-x64", "osx-x64") {
+  dotnet publish Launcher -c Release -r $rid --self-contained `
+    -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
+    -p:Version=1.2.3 -o "Packaging/publish/$rid"
+}
+
 dotnet run --project ReleaseTool -- publish `
   --zip "Meowcrafting 7 v7.12.zip" --overlay overlay `
   --output release --version 7.12.1 `
-  --key C:\keys\meowcrafting-private.pem --github
+  --key C:\keys\meowcrafting-private.pem --github `
+  --launcher-dir Packaging/publish --launcher-version 1.2.3
 
 gh release create v7.12.1 release/* --title "7.12.1"
 ```
 
-Reuse the same `release` folder each time. Upload every file in it, `manifest.json` last. The private key must never be committed.
+Omit `--launcher-dir` and `--launcher-version` to publish a modpack-only update (any older `launcher-*` files in `release` are removed). Missing RIDs are skipped as long as at least one binary is present. Reuse the same `release` folder each time. Upload every file in it, `manifest.json` last. The private key must never be committed.
 
 ## Building the launcher
 

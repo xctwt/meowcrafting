@@ -22,6 +22,8 @@ internal sealed class PublishOptions
     public required string Version { get; init; }
     public required string KeyPath { get; init; }
     public string? OverlayDir { get; init; }
+    public string? LauncherDir { get; init; }
+    public string? LauncherVersion { get; init; }
     public string PackId { get; init; } = "meowcrafting-7";
     public string Channel { get; init; } = "stable";
     public long? Sequence { get; init; }
@@ -67,10 +69,20 @@ internal sealed class PublishResult
     public int BundlesCreated { get; init; }
     public int BundledUniqueObjects { get; init; }
     public int LargeAssets { get; init; }
+    public string? LauncherVersion { get; init; }
+    public int LauncherBuilds { get; init; }
+    public IReadOnlyList<string> LauncherRids { get; init; } = Array.Empty<string>();
 }
 
 internal static class Publisher
 {
+    private static readonly (string Rid, string RelativeBinaryPath, string AssetName)[] LauncherTargets = new[]
+    {
+        ("win-x64", "win-x64/Meowcrafting.exe", "launcher-win-x64.exe"),
+        ("linux-x64", "linux-x64/Meowcrafting", "launcher-linux-x64"),
+        ("osx-x64", "osx-x64/Meowcrafting", "launcher-osx-x64")
+    };
+
     private const int UnixSymlinkFileType = 0xA000;
     private const int UnixFileTypeMask = 0xF000;
     private const int CopyBufferSize = 81920;
@@ -177,6 +189,32 @@ internal static class Publisher
             }
 
             FileSystemSafety.EnsureDirectoryNotSymlink(overlayFull);
+        }
+
+        bool hasLauncherDir = !string.IsNullOrWhiteSpace(options.LauncherDir);
+        bool hasLauncherVersion = !string.IsNullOrWhiteSpace(options.LauncherVersion);
+        if (hasLauncherDir != hasLauncherVersion)
+        {
+            throw new ArgumentException("--launcher-dir and --launcher-version must be provided together.");
+        }
+
+        string? launcherDirFull = null;
+        string? launcherVersion = null;
+        if (hasLauncherDir)
+        {
+            launcherVersion = options.LauncherVersion!.Trim();
+            if (!ManifestCrypto.IsValidLauncherVersion(launcherVersion))
+            {
+                throw new ArgumentException($"--launcher-version must be MAJOR.MINOR.PATCH digits (got '{options.LauncherVersion}').");
+            }
+
+            launcherDirFull = Path.GetFullPath(options.LauncherDir!);
+            if (!Directory.Exists(launcherDirFull))
+            {
+                throw new DirectoryNotFoundException($"Launcher directory not found: '{launcherDirFull}'.");
+            }
+
+            FileSystemSafety.EnsureDirectoryNotSymlink(launcherDirFull);
         }
 
         var extraSeedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -489,6 +527,71 @@ internal static class Publisher
                 totalContentBytes += item.Object.Size;
             }
 
+            var stagedLauncherBuilds = new List<StagedLauncherBuild>();
+            LauncherRelease? manifestLauncher = null;
+            if (launcherDirFull != null)
+            {
+                foreach ((string rid, string relBinary, string assetName) in LauncherTargets)
+                {
+                    string ridDir = Path.Combine(launcherDirFull, rid);
+                    if (!Directory.Exists(ridDir))
+                    {
+                        stderr.WriteLine($"Skipping missing launcher RID '{rid}' (directory not found: '{ridDir}').");
+                        continue;
+                    }
+
+                    FileSystemSafety.EnsureDirectoryNotSymlink(ridDir);
+
+                    string binaryPath = Path.Combine(launcherDirFull, relBinary.Replace('/', Path.DirectorySeparatorChar));
+                    if (!File.Exists(binaryPath))
+                    {
+                        stderr.WriteLine($"Skipping missing launcher RID '{rid}' (binary not found: '{binaryPath}').");
+                        continue;
+                    }
+
+                    FileSystemSafety.EnsureFileNotSymlink(binaryPath);
+                    EnsureNotManifestCollision(assetName, options.ManifestName);
+
+                    if (string.Equals(Path.GetFullPath(binaryPath), keyFull, SafePaths.PathComparison))
+                    {
+                        throw new InvalidOperationException($"Refusing to include private key file '{keyFull}' as a launcher binary.");
+                    }
+
+                    (string sha256, long size) = Hashing
+                        .ComputeFileSha256Async(binaryPath, System.Threading.CancellationToken.None)
+                        .GetAwaiter()
+                        .GetResult();
+
+                    if (size <= 0 || size > ManifestCrypto.MaxLauncherBytes)
+                    {
+                        throw new InvalidDataException(
+                            $"Launcher binary for '{rid}' ('{binaryPath}') size {size} is out of bounds (1..{ManifestCrypto.MaxLauncherBytes}).");
+                    }
+
+                    stagedLauncherBuilds.Add(new StagedLauncherBuild(rid, assetName, sha256, size, binaryPath));
+                }
+
+                if (stagedLauncherBuilds.Count == 0)
+                {
+                    throw new InvalidDataException(
+                        $"No launcher binaries found in '{launcherDirFull}'. Expected one or more of: win-x64/Meowcrafting.exe, linux-x64/Meowcrafting, osx-x64/Meowcrafting.");
+                }
+
+                manifestLauncher = new LauncherRelease
+                {
+                    Version = launcherVersion!,
+                    Builds = stagedLauncherBuilds
+                        .Select(b => new LauncherBuild
+                        {
+                            Rid = b.Rid,
+                            Url = b.AssetName,
+                            Sha256 = b.Sha256,
+                            Size = b.Size
+                        })
+                        .ToList()
+                };
+            }
+
             var manifest = new PackManifest
             {
                 SchemaVersion = PackManifest.CurrentSchemaVersion,
@@ -498,14 +601,16 @@ internal static class Publisher
                 Sequence = sequence,
                 PublishedAt = DateTimeOffset.UtcNow,
                 Bundles = manifestBundles,
-                Files = manifestFiles
+                Files = manifestFiles,
+                Launcher = manifestLauncher
             };
 
             if (options.GitHub)
             {
                 // GitHub Releases: at most 1000 assets per release, each under 2 GiB.
                 const long GitHubMaxAssetBytes = 2L * 1024 * 1024 * 1024 - 1;
-                int assetCount = stagedBundles.Count + flatLargeObjects.Count + 1;
+                int bundleCount = options.DryRun ? (manifestBundles?.Count ?? 0) : stagedBundles.Count;
+                int assetCount = bundleCount + flatLargeObjects.Count + stagedLauncherBuilds.Count + 1;
                 if (assetCount > 1000)
                 {
                     throw new InvalidDataException($"GitHub releases allow 1000 assets; this release needs {assetCount}. Raise --small-file-threshold.");
@@ -519,6 +624,11 @@ internal static class Publisher
                 foreach (var o in flatLargeObjects)
                 {
                     if (o.Size > GitHubMaxAssetBytes) throw new InvalidDataException($"Object {o.Sha256} exceeds GitHub's 2 GiB asset limit.");
+                }
+
+                foreach (StagedLauncherBuild lb in stagedLauncherBuilds)
+                {
+                    if (lb.Size > GitHubMaxAssetBytes) throw new InvalidDataException($"Launcher asset '{lb.AssetName}' exceeds GitHub's 2 GiB asset limit.");
                 }
             }
 
@@ -643,21 +753,70 @@ internal static class Publisher
                     }
                 }
 
+                foreach (StagedLauncherBuild build in stagedLauncherBuilds)
+                {
+                    string targetPath = Path.Combine(outputFull, build.AssetName);
+                    FileSystemSafety.EnsureFileNotSymlink(targetPath);
+
+                    if (File.Exists(targetPath))
+                    {
+                        (string existingHash, long existingLen) = Hashing
+                            .ComputeFileSha256Async(targetPath, System.Threading.CancellationToken.None)
+                            .GetAwaiter()
+                            .GetResult();
+
+                        if (existingLen == build.Size && string.Equals(existingHash, build.Sha256, StringComparison.Ordinal))
+                        {
+                            objectsReused++;
+                            continue;
+                        }
+                    }
+
+                    string tempDest = Path.Combine(outputFull, $".{build.AssetName}.{Guid.NewGuid():N}.tmp");
+                    try
+                    {
+                        File.Copy(build.SourcePath, tempDest, overwrite: true);
+                        File.Move(tempDest, targetPath, overwrite: true);
+                        objectsWritten++;
+                    }
+                    finally
+                    {
+                        FileSystemSafety.TryDeleteFile(tempDest);
+                    }
+                }
+
                 FileSystemSafety.AtomicWriteAllBytes(manifestPath, envelopeBytes);
 
+                // The output folder is reused between releases (for sequence numbers and reuse).
+                // Remove assets from older releases so "upload everything in the folder" stays correct.
+                var referencedLauncherAssets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (StagedLauncherBuild lb in stagedLauncherBuilds) referencedLauncherAssets.Add(lb.AssetName);
+
+                var referencedGitHubAssets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 if (options.GitHub)
                 {
-                    // The output folder is reused between releases (for sequence numbers and reuse).
-                    // Remove assets from older releases so "upload everything in the folder" stays correct.
-                    var referenced = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                    foreach (StagedBundle sb in stagedBundles) referenced.Add(sb.AssetName);
-                    foreach (var o in flatLargeObjects) referenced.Add(GetGitHubLargeAssetName(o.Sha256));
-                    foreach (string file in Directory.EnumerateFiles(outputFull))
+                    foreach (StagedBundle sb in stagedBundles) referencedGitHubAssets.Add(sb.AssetName);
+                    foreach (var o in flatLargeObjects) referencedGitHubAssets.Add(GetGitHubLargeAssetName(o.Sha256));
+                }
+
+                foreach (string file in Directory.EnumerateFiles(outputFull))
+                {
+                    string name = Path.GetFileName(file);
+                    bool isLauncherAsset = name.StartsWith("launcher-", StringComparison.OrdinalIgnoreCase);
+                    if (isLauncherAsset && !referencedLauncherAssets.Contains(name))
                     {
-                        string name = Path.GetFileName(file);
-                        bool ours = name.StartsWith("obj-", StringComparison.OrdinalIgnoreCase)
+                        File.Delete(file);
+                        continue;
+                    }
+
+                    if (options.GitHub)
+                    {
+                        bool isPackAsset = name.StartsWith("obj-", StringComparison.OrdinalIgnoreCase)
                             || (name.StartsWith("small-files", StringComparison.OrdinalIgnoreCase) && name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase));
-                        if (ours && !referenced.Contains(name)) File.Delete(file);
+                        if (isPackAsset && !referencedGitHubAssets.Contains(name))
+                        {
+                            File.Delete(file);
+                        }
                     }
                 }
             }
@@ -683,7 +842,10 @@ internal static class Publisher
                 GitHubMode = options.GitHub,
                 BundlesCreated = manifestBundles?.Count ?? 0,
                 BundledUniqueObjects = bundledUniqueObjects,
-                LargeAssets = options.GitHub ? flatLargeObjects.Count : 0
+                LargeAssets = options.GitHub ? flatLargeObjects.Count : 0,
+                LauncherVersion = manifestLauncher?.Version,
+                LauncherBuilds = stagedLauncherBuilds.Count,
+                LauncherRids = stagedLauncherBuilds.Select(b => b.Rid).ToList()
             };
         }
         finally
@@ -812,6 +974,36 @@ internal static class Publisher
 
                 VerifyBundleEntries(localBundlePath, bundleId, expectedObjects);
                 objectsChecked += expectedObjects.Count;
+            }
+
+            if (manifest.Launcher != null)
+            {
+                foreach (LauncherBuild build in manifest.Launcher.Builds)
+                {
+                    string? localPath = TryResolveLocalAssetPath(manifestUri, manifestDir, build.Url);
+                    if (localPath == null)
+                    {
+                        continue;
+                    }
+
+                    if (!File.Exists(localPath))
+                    {
+                        throw new FileNotFoundException($"Missing launcher binary for '{build.Rid}': '{localPath}'.", localPath);
+                    }
+
+                    (string actualHash, long actualLen) = Hashing
+                        .ComputeFileSha256Async(localPath, System.Threading.CancellationToken.None)
+                        .GetAwaiter()
+                        .GetResult();
+
+                    if (actualLen != build.Size || !string.Equals(actualHash, build.Sha256, StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw new InvalidDataException(
+                            $"Launcher binary mismatch for '{build.Rid}' ({localPath}): expected {build.Sha256}/{build.Size}, got {actualHash}/{actualLen}.");
+                    }
+
+                    objectsChecked++;
+                }
             }
         }
 
@@ -1326,6 +1518,24 @@ internal static class Publisher
                 }
             }
         }
+    }
+
+    private sealed class StagedLauncherBuild
+    {
+        public StagedLauncherBuild(string rid, string assetName, string sha256, long size, string sourcePath)
+        {
+            Rid = rid;
+            AssetName = assetName;
+            Sha256 = sha256;
+            Size = size;
+            SourcePath = sourcePath;
+        }
+
+        public string Rid { get; }
+        public string AssetName { get; }
+        public string Sha256 { get; }
+        public long Size { get; }
+        public string SourcePath { get; }
     }
 
     private sealed class StagedBundle
