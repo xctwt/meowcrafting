@@ -60,21 +60,46 @@ internal static class AppleSiliconNatives
             if (!a.Natives) jars.Add(path);
         }
 
-        // Re-extract every launch: a handful of small files, and it guarantees the folder matches the jars.
-        var temp = nativesDir + ".tmp";
-        if (Directory.Exists(temp)) Directory.Delete(temp, recursive: true);
-        Directory.CreateDirectory(temp);
-        foreach (var a in Artifacts.Where(a => a.Natives))
-            ExtractNatives(Path.Combine(libDir, a.FileName), temp);
-        foreach (var name in RequiredNatives)
+        // Re-extract every launch (a handful of small files) so the folder always matches the jars.
+        // Extract to a unique temp folder, then swap it in; the old folder is restored if the swap fails.
+        var temp = $"{nativesDir}.tmp-{Guid.NewGuid():N}";
+        var backup = $"{nativesDir}.old-{Guid.NewGuid():N}";
+        try
         {
-            if (!File.Exists(Path.Combine(temp, name)))
-                throw new InvalidDataException($"Apple Silicon natives are missing {name}.");
+            Directory.CreateDirectory(temp);
+            foreach (var a in Artifacts.Where(a => a.Natives))
+                ExtractNatives(Path.Combine(libDir, a.FileName), temp);
+            foreach (var name in RequiredNatives)
+            {
+                if (!File.Exists(Path.Combine(temp, name)))
+                    throw new InvalidDataException($"Apple Silicon natives are missing {name}.");
+            }
+
+            bool hadOld = Directory.Exists(nativesDir);
+            if (hadOld) Directory.Move(nativesDir, backup);
+            try
+            {
+                Directory.Move(temp, nativesDir);
+            }
+            catch
+            {
+                if (hadOld && !Directory.Exists(nativesDir)) Directory.Move(backup, nativesDir);
+                throw;
+            }
         }
-        if (Directory.Exists(nativesDir)) Directory.Delete(nativesDir, recursive: true);
-        Directory.Move(temp, nativesDir);
+        finally
+        {
+            TryDelete(temp);
+            TryDelete(backup);
+        }
 
         return new Result(jars, nativesDir);
+    }
+
+    private static void TryDelete(string dir)
+    {
+        try { if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
     }
 
     private static async Task<bool> HasHashAsync(string path, string sha256, CancellationToken token)
@@ -87,15 +112,25 @@ internal static class AppleSiliconNatives
 
     private static async Task DownloadAsync(HttpClient http, Artifact a, string path, CancellationToken token)
     {
-        var bytes = await http.GetByteArrayAsync(a.Url, token).ConfigureAwait(false);
+        // Small files: a stuck download should fall back to Rosetta quickly, not after the 10-minute client timeout.
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+        timeout.CancelAfter(TimeSpan.FromSeconds(60));
+        var bytes = await http.GetByteArrayAsync(a.Url, timeout.Token).ConfigureAwait(false);
         if (bytes.LongLength != a.Size)
             throw new InvalidDataException($"{a.FileName}: expected {a.Size} bytes, got {bytes.LongLength}.");
         var hash = Convert.ToHexString(SHA256.HashData(bytes));
         if (!string.Equals(hash, a.Sha256, StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException($"{a.FileName} failed SHA-256 verification.");
-        var temp = path + ".tmp";
-        await File.WriteAllBytesAsync(temp, bytes, token).ConfigureAwait(false);
-        File.Move(temp, path, overwrite: true);
+        var temp = $"{path}.tmp-{Guid.NewGuid():N}";
+        try
+        {
+            await File.WriteAllBytesAsync(temp, bytes, token).ConfigureAwait(false);
+            File.Move(temp, path, overwrite: true);
+        }
+        finally
+        {
+            try { File.Delete(temp); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        }
     }
 
     private static void ExtractNatives(string jar, string destination)

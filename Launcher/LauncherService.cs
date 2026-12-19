@@ -76,12 +76,9 @@ public sealed partial class LauncherService
     }
 
     // MEOWCRAFTING_APPLE_SILICON=0/1 forces the mode for testing without touching settings.
-    private bool UseAppleSiliconNative => Environment.GetEnvironmentVariable("MEOWCRAFTING_APPLE_SILICON") switch
-    {
-        "0" => false,
-        "1" => true,
-        _ => AppleSiliconNative,
-    };
+    private static string? AppleSiliconOverride =>
+        Environment.GetEnvironmentVariable("MEOWCRAFTING_APPLE_SILICON") switch { "0" => "0", "1" => "1", _ => null };
+    private bool UseAppleSiliconNative => AppleSiliconOverride is { } v ? v == "1" : AppleSiliconNative;
 
     /// <summary>Splits "-Xss2m -Dfoo=\"a b\"" into arguments, honouring double quotes.</summary>
     internal static List<string> SplitArgs(string? text)
@@ -122,12 +119,25 @@ public sealed partial class LauncherService
         return settings;
     }
 
+    private readonly object _saveLock = new();
+
+    // Called from the UI thread and from the game-exit callback (thread pool), so serialize writes.
     public void SaveSettings()
     {
-        Directory.CreateDirectory(SettingsDir);
-        var temp = SettingsFile + ".tmp";
-        File.WriteAllText(temp, JsonSerializer.Serialize(_settings, ChannelConfig.Json));
-        File.Move(temp, SettingsFile, overwrite: true);
+        lock (_saveLock)
+        {
+            Directory.CreateDirectory(SettingsDir);
+            var temp = $"{SettingsFile}.{Guid.NewGuid():N}.tmp";
+            try
+            {
+                File.WriteAllText(temp, JsonSerializer.Serialize(_settings, ChannelConfig.Json));
+                File.Move(temp, SettingsFile, overwrite: true);
+            }
+            finally
+            {
+                try { File.Delete(temp); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+            }
+        }
     }
 
     private string EnsureInstallDir()
@@ -263,7 +273,13 @@ public sealed partial class LauncherService
         await GameRunner.RunAsync(root, gameDir, memory, _channel.Server, session, new Scaled(progress, 0.5, 1.0), token,
             SplitArgs(JvmArgs), exit =>
             {
-                if (exit.AppleSiliconFailed)
+                if (exit.AppleSiliconFailed && AppleSiliconOverride is not null)
+                {
+                    // Forced by the environment: leave settings alone and report it as a normal crash.
+                    GameLog.Info("Apple Silicon mode failed (forced by MEOWCRAFTING_APPLE_SILICON, settings unchanged).");
+                    exit = exit with { AppleSiliconFailed = false };
+                }
+                else if (exit.AppleSiliconFailed)
                 {
                     // Next Play uses Rosetta; the player can turn Apple Silicon mode back on in Settings.
                     AppleSiliconNative = false;

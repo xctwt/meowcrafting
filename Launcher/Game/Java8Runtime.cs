@@ -71,11 +71,6 @@ internal static class Java8Runtime
                 return CreateMacPlatform(requiresRosetta: false);
             }
 
-            if (arch == Architecture.Arm64)
-            {
-                return CreateMacPlatform(requiresRosetta: true);
-            }
-
             throw new PlatformNotSupportedException($"macOS architecture '{arch}' is not supported for Minecraft 1.7.10.");
         }
 
@@ -309,10 +304,13 @@ internal static class Java8Runtime
 
     private static async Task<AdoptiumPackage> FetchLatestAzulArm64PackageAsync(HttpClient httpClient, CancellationToken token)
     {
-        using var response = await httpClient.GetAsync(AzulArm64Endpoint, token).ConfigureAwait(false);
+        // Short timeout: a stuck metadata request should fall back to Rosetta quickly, not after 10 minutes.
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+        timeout.CancelAfter(TimeSpan.FromSeconds(30));
+        using var response = await httpClient.GetAsync(AzulArm64Endpoint, timeout.Token).ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
-        await using var stream = await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false);
-        using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: token).ConfigureAwait(false);
+        await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token).ConfigureAwait(false);
+        using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: timeout.Token).ConfigureAwait(false);
 
         if (doc.RootElement.ValueKind == JsonValueKind.Array)
         {
@@ -666,6 +664,35 @@ internal static class Java8Runtime
         {
             // Best-effort cleanup only.
         }
+    }
+
+    /// <summary>Runs "java -version" so a Java that can't execute (quarantine, wrong arch, damaged) fails here, before launch.</summary>
+    internal static async Task ProbeAsync(string javaPath, CancellationToken token)
+    {
+        using var probe = Process.Start(new ProcessStartInfo
+        {
+            FileName = javaPath,
+            ArgumentList = { "-version" },
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true
+        }) ?? throw new InvalidOperationException("Java did not start.");
+        var stderr = probe.StandardError.ReadToEndAsync(token);
+        _ = probe.StandardOutput.ReadToEndAsync(token);
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+        timeout.CancelAfter(TimeSpan.FromSeconds(30));
+        try
+        {
+            await probe.WaitForExitAsync(timeout.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!token.IsCancellationRequested)
+        {
+            try { probe.Kill(entireProcessTree: true); } catch { }
+            throw new InvalidOperationException("Java did not respond to -version.");
+        }
+        if (probe.ExitCode != 0)
+            throw new InvalidOperationException($"Java exited with code {probe.ExitCode}: {(await stderr.ConfigureAwait(false)).Trim()}");
     }
 
     private static bool IsRosettaAvailable()

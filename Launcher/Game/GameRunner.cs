@@ -23,9 +23,9 @@ public static class GameRunner
 
     // LWJGL 2 (Minecraft 1.7.10) must NOT receive -XstartOnFirstThread on macOS,
     // which CmlLib.Core adds by default for OSX.
-    // In Apple Silicon mode the arm64 natives folder replaces CmlLib's x64 one, and the
-    // LWJGL 2.9.4 jars go in front of the classpath so they win over the profile's 2.9.x jars.
-    private static MArgument[] MacOsLegacyJvmArgs(AppleSiliconNatives.Result? arm64) =>
+    // In Apple Silicon mode ${natives_directory} and ${classpath} are overridden through
+    // MLaunchOption.ArgumentDictionary (see BuildLaunchOption), not by editing these templates.
+    private static readonly MArgument[] MacOsLegacyJvmArgs =
     [
         new("-Xdock:name=Meowcrafting"),
         new("-XX:+UnlockExperimentalVMOptions"),
@@ -35,22 +35,23 @@ public static class GameRunner
         new("-XX:MaxGCPauseMillis=50"),
         new("-XX:G1HeapRegionSize=16M"),
         new("-Dlog4j2.formatMsgNoLookups=true"),
-        new(arm64 is null
-            ? "-Djava.library.path=${natives_directory}"
-            : "-Djava.library.path=" + arm64.NativesDirectory),
+        new("-Djava.library.path=${natives_directory}"),
         new("-cp"),
-        new(arm64 is null
-            ? "${classpath}"
-            : string.Join(':', arm64.ClasspathJars) + ":${classpath}")
+        new("${classpath}")
     ];
 
-    // Lines in the game's output that mean the arm64 natives or arm64 Java failed, not a mod.
+    // Output that means the arm64 natives or arm64 Java failed, not a mod. Only checked during
+    // startup (until the sound engine starts, which is after OpenAL loads) and never in chat lines.
     private static readonly string[] NativeFailureMarkers =
     [
         "UnsatisfiedLinkError", "LWJGLException", "Pixel format not accelerated", "incompatible architecture",
-        "wrong architecture", "mach-o", "Could not initialize class org.lwjgl", "Library not loaded",
-        "A fatal error has been detected by the Java Runtime Environment", "hs_err_pid", "code signature"
+        "Could not initialize class org.lwjgl", "sealing violation",
+        "A fatal error has been detected by the Java Runtime Environment"
     ];
+    private const string StartupFinishedMarker = "Sound engine started";
+
+    private static bool HasNativeFailureMarker(string text) =>
+        NativeFailureMarkers.Any(m => text.Contains(m, StringComparison.OrdinalIgnoreCase));
 
     public static async Task RunAsync(
         string root,
@@ -90,10 +91,12 @@ public static class GameRunner
             try
             {
                 javaPath = await Java8Runtime.EnsureAsync(fullRoot, SharedHttpClient, platform, ReportJava, token).ConfigureAwait(false);
+                await Java8Runtime.ProbeAsync(javaPath, token).ConfigureAwait(false);
                 arm64 = await AppleSiliconNatives.EnsureAsync(fullRoot, SharedHttpClient, ReportJava, token).ConfigureAwait(false);
                 GameLog.Info("Apple Silicon mode: arm64 Java and LWJGL 2.9.4 natives.");
             }
-            catch (Exception e) when (e is not OperationCanceledException)
+            // HttpClient timeouts are OperationCanceledException too; only a real cancel stops the launch.
+            catch (Exception e) when (!token.IsCancellationRequested)
             {
                 GameLog.Info($"Apple Silicon mode unavailable, using Rosetta instead: {e.Message}");
                 platform = Java8Runtime.DetectPlatform(preferNativeArm64: false);
@@ -193,6 +196,15 @@ public static class GameRunner
             arm64);
 
         var process = launcher.BuildProcess(version, launchOption);
+        if (arm64 is not null)
+        {
+            // Second pass: same launch, but with the profile's LWJGL 2.9.x jars swapped for 2.9.4.
+            var classpath = Arm64Classpath(ReadClasspath(process.StartInfo.Arguments), arm64, launchOption.PathSeparator);
+            process.Dispose();
+            launchOption = BuildLaunchOption(mcPath, version, javaPath, fullGameDir, session, maxRamMb, minRamMb,
+                serverHost, serverPort, platform, extraJvmArgs, arm64, classpath);
+            process = launcher.BuildProcess(version, launchOption);
+        }
         process.StartInfo.WorkingDirectory = fullGameDir;
         process.StartInfo.UseShellExecute = false;
         // Capture the game's console for the Logs view and crash reports.
@@ -202,15 +214,14 @@ public static class GameRunner
         process.StartInfo.StandardErrorEncoding = System.Text.Encoding.UTF8;
         process.StartInfo.CreateNoWindow = true;
         process.EnableRaisingEvents = true;
-        var nativeFailure = false;
+        int nativeFailure = 0, startupFinished = 0;
         void OnGameOutput(string? line)
         {
             GameLog.Game(line);
-            if (arm64 is not null && line is not null && !nativeFailure &&
-                NativeFailureMarkers.Any(m => line.Contains(m, StringComparison.OrdinalIgnoreCase)))
-            {
-                nativeFailure = true;
-            }
+            if (arm64 is null || line is null || Volatile.Read(ref startupFinished) == 1) return;
+            if (line.Contains(StartupFinishedMarker, StringComparison.Ordinal)) Volatile.Write(ref startupFinished, 1);
+            else if (!line.Contains("[CHAT]", StringComparison.Ordinal) && HasNativeFailureMarker(line))
+                Volatile.Write(ref nativeFailure, 1);
         }
         process.OutputDataReceived += (_, e) => OnGameOutput(e.Data);
         process.ErrorDataReceived += (_, e) => OnGameOutput(e.Data);
@@ -221,15 +232,17 @@ public static class GameRunner
             try { process.WaitForExit(); code = process.ExitCode; } catch (InvalidOperationException) { code = 0; }
             var crash = FindCrashReport(fullGameDir, startedAt);
             GameLog.Info($"Minecraft exited with code {code}.");
+            string? crashText = null;
             if (crash is not null)
             {
                 GameLog.Info($"Crash report: {crash}");
-                try { GameLog.Add(File.ReadAllText(crash)); } catch (IOException) { }
+                try { crashText = File.ReadAllText(crash); GameLog.Add(crashText); } catch (IOException) { }
             }
             process.Dispose();
             ClearRunningGame(fullGameDir);
             // Only blame Apple Silicon mode for a crash whose output points at natives or the JVM.
-            var arm64Failed = arm64 is not null && code != 0 && nativeFailure;
+            var arm64Failed = arm64 is not null && code != 0 && Volatile.Read(ref startupFinished) == 0 &&
+                (Volatile.Read(ref nativeFailure) == 1 || (crashText is not null && HasNativeFailureMarker(crashText)));
             if (arm64Failed) GameLog.Info("The crash looks like an Apple Silicon mode problem.");
             onExit?.Invoke(new GameExit(code, crash, arm64Failed));
         };
@@ -386,8 +399,20 @@ public static class GameRunner
         int serverPort,
         Java8Runtime.PlatformInfo platform,
         IReadOnlyList<string>? extraJvmArgs = null,
-        AppleSiliconNatives.Result? arm64 = null)
+        AppleSiliconNatives.Result? arm64 = null,
+        string? classpathOverride = null)
     {
+        var arguments = new Dictionary<string, string>
+        {
+            ["game_directory"] = gameDir
+        };
+        if (arm64 is not null)
+        {
+            // Apple Silicon mode: arm64 natives folder, and (second pass) the LWJGL 2.9.4 classpath.
+            arguments["natives_directory"] = arm64.NativesDirectory;
+            if (classpathOverride is not null) arguments["classpath"] = classpathOverride;
+        }
+
         var option = new MLaunchOption
         {
             Path = mcPath,
@@ -399,10 +424,7 @@ public static class GameRunner
             // No DockName: CmlLib emits it as "-Xdock:name <value>" (two tokens) on every OS, and
             // Java on Windows/Linux refuses to start with -Xdock. macOS gets -Xdock:name=... below.
             VersionType = "Meowcrafting",
-            ArgumentDictionary = new Dictionary<string, string>
-            {
-                ["game_directory"] = gameDir
-            }
+            ArgumentDictionary = arguments
         };
 
         if (!string.IsNullOrEmpty(serverHost))
@@ -419,10 +441,40 @@ public static class GameRunner
 
         if (OperatingSystem.IsMacOS() || platform.LauncherOsName == LauncherOSRule.OSX)
         {
-            option.JvmArgumentOverrides = MacOsLegacyJvmArgs(arm64);
+            option.JvmArgumentOverrides = MacOsLegacyJvmArgs;
         }
 
+
         return option;
+    }
+
+    /// <summary>Reads the -cp value back out of CmlLib's argument string (escaped with quotes if it has spaces).</summary>
+    internal static string ReadClasspath(string arguments)
+    {
+        var i = arguments.IndexOf(" -cp ", StringComparison.Ordinal);
+        if (i < 0) throw new InvalidOperationException("The launch command has no classpath.");
+        var rest = arguments[(i + 5)..];
+        if (rest.StartsWith('"'))
+        {
+            var end = rest.IndexOf('"', 1);
+            if (end < 0) throw new InvalidOperationException("The launch command has a malformed classpath.");
+            return rest[1..end];
+        }
+        var space = rest.IndexOf(' ');
+        return space < 0 ? rest : rest[..space];
+    }
+
+    /// <summary>The classpath without the profile's LWJGL jars, with the 2.9.4 jars in front (like Prism's LWJGL component).</summary>
+    internal static string Arm64Classpath(string classpath, AppleSiliconNatives.Result arm64, string separator)
+    {
+        static bool IsProfileLwjgl(string entry)
+        {
+            var e = entry.Replace('\\', '/');
+            return e.Contains("/org/lwjgl/lwjgl/lwjgl/", StringComparison.Ordinal)
+                || e.Contains("/org/lwjgl/lwjgl/lwjgl_util/", StringComparison.Ordinal);
+        }
+        var kept = classpath.Split(separator, StringSplitOptions.RemoveEmptyEntries).Where(e => !IsProfileLwjgl(e));
+        return string.Join(separator, arm64.ClasspathJars.Concat(kept));
     }
 
     internal static (string? Host, int Port) ParseServerAddress(string? server)
