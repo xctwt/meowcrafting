@@ -20,6 +20,7 @@ public sealed class MainWindow : Window
 {
     private const string RulesUrl = "https://docs.google.com/document/d/1jZVKZDlldJSzJ_mmECzVlLktea3Y4s1zTH6or4UlGeM";
     private const double TitleBarHeight = 32;
+    private const double MacTitleBarHeight = 28;
 
     private readonly LauncherService _service;
     private readonly SnowfallOverlay _snowfall;
@@ -27,9 +28,7 @@ public sealed class MainWindow : Window
 
     private readonly HyperlinkButton _rulesLink;
     private readonly Button _settingsButton;
-    private readonly TabStrip _accountTabs;
-    private readonly TabStripItem _nicknameTab;
-    private readonly TabStripItem _microsoftTab;
+    private readonly AccountSwitch _accountSwitch;
     private readonly TextBox _nicknameInput;
     private readonly Border _microsoftNote;
     private readonly TextBlock _microsoftNoteText;
@@ -74,22 +73,29 @@ public sealed class MainWindow : Window
         {
         }
 
-        bool windows = OperatingSystem.IsWindows();
-        if (windows)
+        PlatformLook.Apply(this);
+        var look = PlatformLook.Current;
+        bool windows = look == Look.Windows && OperatingSystem.IsWindows();
+        double top = 20;
+        if (PlatformLook.NativeChrome)
         {
-            // Mica on Windows 11, acrylic on Windows 10, solid colour otherwise.
+            // Windows: Mica (11) or acrylic (10) under an extended title bar.
+            // macOS: vibrancy under a unified title bar, traffic lights on top.
             ExtendClientAreaToDecorationsHint = true;
-            ExtendClientAreaTitleBarHeightHint = TitleBarHeight;
-            TransparencyLevelHint = new[] { WindowTransparencyLevel.Mica, WindowTransparencyLevel.AcrylicBlur, WindowTransparencyLevel.None };
+            ExtendClientAreaTitleBarHeightHint = windows ? TitleBarHeight : MacTitleBarHeight;
+            TransparencyLevelHint = windows
+                ? new[] { WindowTransparencyLevel.Mica, WindowTransparencyLevel.AcrylicBlur, WindowTransparencyLevel.None }
+                : new[] { WindowTransparencyLevel.AcrylicBlur, WindowTransparencyLevel.None };
             Background = Brushes.Transparent;
             PropertyChanged += (_, e) =>
             {
                 if (e.Property == ActualTransparencyLevelProperty) ApplyBackdropFallback();
             };
+            top = windows ? TitleBarHeight + 4 : MacTitleBarHeight + 6;
         }
         else
         {
-            Background = new SolidColorBrush(Color.FromRgb(32, 32, 32));
+            Background = new SolidColorBrush(PlatformLook.WindowColor);
         }
 
         var root = new Grid();
@@ -100,7 +106,7 @@ public sealed class MainWindow : Window
         var layout = new Grid
         {
             RowDefinitions = new RowDefinitions("Auto,*,Auto,Auto"),
-            Margin = new Thickness(32, windows ? TitleBarHeight + 4 : 20, 20, 24),
+            Margin = new Thickness(32, top, 20, 24),
         };
 
         // Header: name on the left, Rules and Settings on the right.
@@ -109,27 +115,30 @@ public sealed class MainWindow : Window
         {
             Text = "Meowcrafting",
             FontSize = 28,
-            FontWeight = FontWeight.SemiBold,
-            FontFamily = windows ? new FontFamily("Segoe UI Variable Display, Segoe UI") : FontFamily.Default,
+            FontFamily = PlatformLook.TitleFont ?? FontFamily.Default,
+            FontWeight = look == Look.Gnome ? FontWeight.Bold : FontWeight.SemiBold,
             VerticalAlignment = VerticalAlignment.Center,
         });
         _rulesLink = new HyperlinkButton
         {
             NavigateUri = new Uri(RulesUrl),
-            Foreground = new SolidColorBrush(Color.FromArgb(200, 255, 255, 255)),
             VerticalAlignment = VerticalAlignment.Center,
         };
+        // Windows links use the accent colour, which can be grey; keep them readable there.
+        if (look == Look.Windows) _rulesLink.Foreground = new SolidColorBrush(Color.FromArgb(200, 255, 255, 255));
         Grid.SetColumn(_rulesLink, 1);
         header.Children.Add(_rulesLink);
         _settingsButton = new Button
         {
             Content = GearIcon(windows),
             Background = Brushes.Transparent,
+            MinHeight = 0,
             BorderThickness = new Thickness(0),
             Padding = new Thickness(8),
             Margin = new Thickness(4, 0, 0, 0),
             VerticalAlignment = VerticalAlignment.Center,
         };
+        _settingsButton.Classes.Add("subtle");
         _settingsButton.Click += (_, _) => OpenSettings();
         Grid.SetColumn(_settingsButton, 2);
         header.Children.Add(_settingsButton);
@@ -182,8 +191,10 @@ public sealed class MainWindow : Window
             Background = Brushes.Transparent,
             BorderThickness = new Thickness(0),
             Padding = new Thickness(8, 6),
+            MinHeight = 0,
             VerticalAlignment = VerticalAlignment.Top,
         };
+        errorClose.Classes.Add("subtle");
         errorClose.Click += (_, _) => ClearError();
         Grid.SetColumn(errorClose, 2);
         errorGrid.Children.Add(errorClose);
@@ -194,14 +205,9 @@ public sealed class MainWindow : Window
         // Account, name and Play.
         var bottom = new StackPanel { Spacing = 10, Width = 420, HorizontalAlignment = HorizontalAlignment.Left };
 
-        _nicknameTab = new TabStripItem { FontSize = 14, MinHeight = 32, Padding = new Thickness(0, 0, 16, 0) };
-        _microsoftTab = new TabStripItem { FontSize = 14, MinHeight = 32, Padding = new Thickness(0, 0, 16, 0) };
-        _accountTabs = new TabStrip { HorizontalAlignment = HorizontalAlignment.Left };
-        _accountTabs.Items.Add(_nicknameTab);
-        _accountTabs.Items.Add(_microsoftTab);
-        _accountTabs.SelectedIndex = _useMicrosoft ? 1 : 0;
-        _accountTabs.SelectionChanged += (_, _) => SetAccountMode(_accountTabs.SelectedIndex == 1);
-        bottom.Children.Add(_accountTabs);
+        _accountSwitch = new AccountSwitch(_useMicrosoft ? 1 : 0);
+        _accountSwitch.Changed += i => SetAccountMode(i == 1);
+        bottom.Children.Add(_accountSwitch);
 
         _statusPanel = new StackPanel { Spacing = 6, IsVisible = false };
         _statusText = new TextBlock { FontSize = 12, Opacity = 0.8, TextTrimming = TextTrimming.CharacterEllipsis };
@@ -285,7 +291,7 @@ public sealed class MainWindow : Window
     {
         // No Mica/acrylic available (older Windows, transparency off): use the Windows dark base colour.
         Background = ActualTransparencyLevel == WindowTransparencyLevel.None
-            ? new SolidColorBrush(Color.FromRgb(32, 32, 32))
+            ? new SolidColorBrush(PlatformLook.WindowColor)
             : Brushes.Transparent;
     }
 
@@ -356,8 +362,7 @@ public sealed class MainWindow : Window
         Title = Strings.WindowTitle(_russian);
         _rulesLink.Content = Strings.Rules(_russian);
         ToolTip.SetTip(_settingsButton, Strings.SettingsButtonTooltip(_russian));
-        _nicknameTab.Content = Strings.OfflineTab(_russian);
-        _microsoftTab.Content = Strings.MicrosoftTab(_russian);
+        _accountSwitch.SetLabels(Strings.OfflineTab(_russian), Strings.MicrosoftTab(_russian));
         _nicknameInput.Watermark = Strings.NicknamePlaceholder(_russian);
         _microsoftNoteText.Text = Strings.MicrosoftHint(_russian);
         _playButton.Content = Strings.Play(_russian);
@@ -455,7 +460,7 @@ public sealed class MainWindow : Window
         _playButton.IsVisible = idle;
         _cancelButton.IsVisible = !idle;
         _cancelButton.IsEnabled = !idle;
-        _accountTabs.IsEnabled = idle;
+        _accountSwitch.IsEnabled = idle;
         _nicknameInput.IsEnabled = idle;
         _settingsButton.IsEnabled = idle;
     }

@@ -61,9 +61,9 @@ internal sealed class SettingsDialog : Grid
             Margin = new Thickness(0, 16),
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center,
-            CornerRadius = new CornerRadius(8),
+            CornerRadius = new CornerRadius(PlatformLook.DialogRadius),
             ClipToBounds = true,
-            Background = new SolidColorBrush(Color.FromRgb(43, 43, 43)),
+            Background = new SolidColorBrush(PlatformLook.DialogColor),
             BorderBrush = new SolidColorBrush(Color.FromArgb(40, 255, 255, 255)),
             BorderThickness = new Thickness(1),
             BoxShadow = BoxShadows.Parse("0 8 32 0 #66000000"),
@@ -92,6 +92,7 @@ internal sealed class SettingsDialog : Grid
         _memory.SmallChange = StepMb;
         _memory.LargeChange = 1024;
         _memory.IsSnapToTickEnabled = true;
+        PlatformLook.StyleSlider(_memory);
         _memory.PropertyChanged += (_, e) =>
         {
             if (e.Property == RangeBase.ValueProperty) UpdateMemoryText();
@@ -116,14 +117,17 @@ internal sealed class SettingsDialog : Grid
 
         _done.Classes.Add("accent");
         _done.Click += (_, _) => TryApplyAndClose();
-        var footer = new Border
-        {
-            Background = new SolidColorBrush(Color.FromRgb(32, 32, 32)),
-            BorderBrush = new SolidColorBrush(Color.FromArgb(25, 255, 255, 255)),
-            BorderThickness = new Thickness(0, 1, 0, 0),
-            Padding = new Thickness(24, 16),
-            Child = Row(_openFolder, _done),
-        };
+        // Windows dialogs have a darker footer band; macOS and GNOME keep buttons on the card.
+        var footer = PlatformLook.DialogFooterBand
+            ? new Border
+            {
+                Background = new SolidColorBrush(Color.FromRgb(32, 32, 32)),
+                BorderBrush = new SolidColorBrush(Color.FromArgb(25, 255, 255, 255)),
+                BorderThickness = new Thickness(0, 1, 0, 0),
+                Padding = new Thickness(24, 16),
+                Child = Row(_openFolder, _done),
+            }
+            : new Border { Padding = new Thickness(24, 4, 24, 20), Child = Row(_openFolder, _done) };
         Grid.SetRow(footer, 1);
         cardGrid.Children.Add(footer);
 
