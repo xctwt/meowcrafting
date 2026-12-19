@@ -1,4 +1,5 @@
-﻿using Avalonia;
+using Avalonia;
+using Avalonia.Media;
 using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Themes.Fluent;
 
@@ -11,8 +12,16 @@ internal static class Program
     {
         if (args.Length > 0 && args[0] == "--verify-install")
             return InstallSmokeTest.Run(args).GetAwaiter().GetResult();
-        return AppBuilder.Configure<LauncherApp>().UsePlatformDetect().WithInterFont()
-            .StartWithClassicDesktopLifetime(args);
+        var builder = AppBuilder.Configure<LauncherApp>().UsePlatformDetect();
+        // Native system font on Windows (Segoe UI Variable on 11, Segoe UI on 10); Inter elsewhere.
+        builder = OperatingSystem.IsWindows()
+            ? builder.With(new FontManagerOptions
+            {
+                DefaultFamilyName = Environment.OSVersion.Version.Build >= 22000 ? "Segoe UI Variable Text" : "Segoe UI",
+                FontFallbacks = new[] { new FontFallback { FontFamily = new Avalonia.Media.FontFamily("Segoe UI") } },
+            })
+            : builder.WithInterFont();
+        return builder.StartWithClassicDesktopLifetime(args);
     }
 }
 

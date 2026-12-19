@@ -3,701 +3,296 @@ using System.Threading;
 using System.Threading.Tasks;
 using Avalonia;
 using Avalonia.Controls;
-using Avalonia.Controls.Shapes;
+using Avalonia.Controls.Primitives;
 using Avalonia.Input;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Media.Imaging;
-using Avalonia.Threading;
+using Avalonia.Platform;
 
 namespace Meowcrafting;
 
 /// <summary>
-/// Main window for the Meowcrafting 7 Christmas Edition launcher.
-/// Code-only Avalonia 11.3.9 UI.
+/// Main launcher window. Uses the stock Fluent controls and, on Windows, a Mica
+/// backdrop under an extended title bar so it looks like a native Windows app.
 /// </summary>
 public sealed class MainWindow : Window
 {
-    private readonly LauncherService _service;
-
-    // Media resources disposed cleanly when window closes
-    private readonly Bitmap? _catIconBitmap;
-
-    // Interactive controls
-    private readonly SnowfallOverlay _snowfall;
-    private readonly SettingsOverlay _settingsOverlay;
-
-    private readonly Button _langToggleButton;
-    private readonly Button _settingsButton;
-
-    private readonly Border _errorBanner;
-    private readonly TextBlock _errorTitleText;
-    private readonly SelectableTextBlock _errorMessageText;
-    private readonly Button _errorDismissButton;
-
-    private readonly Button _offlineTabButton;
-    private readonly Button _microsoftTabButton;
-    private readonly TextBox _nicknameInput;
-    private readonly Border _microsoftCard;
-    private readonly TextBlock _microsoftTitleText;
-    private readonly TextBlock _microsoftHintText;
-
-    private readonly TextBlock _statusText;
-    private readonly TextBlock _percentText;
-    private readonly Button _ramBadgeButton;
-    private StackPanel _statusPanel = null!;
-    private Button _rulesButton = null!;
     private const string RulesUrl = "https://docs.google.com/document/d/1jZVKZDlldJSzJ_mmECzVlLktea3Y4s1zTH6or4UlGeM";
+    private const double TitleBarHeight = 32;
 
-    private void OpenRules()
-    {
-        try { LauncherService.OpenUrl(RulesUrl); }
-        catch (Exception ex) { ShowError(ErrorKind.FolderFailed, ExtractMessage(ex)); }
-    }
-    private readonly PixelProgressBar _progressBar;
+    private readonly LauncherService _service;
+    private readonly SnowfallOverlay _snowfall;
+    private readonly SettingsDialog _settings;
 
+    private readonly HyperlinkButton _rulesLink;
+    private readonly Button _settingsButton;
+    private readonly TabStrip _accountTabs;
+    private readonly TabStripItem _nicknameTab;
+    private readonly TabStripItem _microsoftTab;
+    private readonly TextBox _nicknameInput;
+    private readonly Border _microsoftNote;
+    private readonly TextBlock _microsoftNoteText;
     private readonly Button _playButton;
     private readonly Button _cancelButton;
+    private readonly StackPanel _statusPanel;
+    private readonly TextBlock _statusText;
+    private readonly ProgressBar _progressBar;
+    private readonly Border _errorBar;
+    private readonly TextBlock _errorTitle;
+    private readonly SelectableTextBlock _errorMessage;
 
-    // UI state
     private bool _russian;
     private bool _useMicrosoft;
     private int _memoryMb;
     private bool _isLaunching;
     private bool _isCancelling;
-    private bool _hasActiveError;
-    private ErrorKind _errorKind;
-    private string _errorDetail = string.Empty;
-    private StatusKind _statusKind = StatusKind.Ready;
-    private string _customStatusMessage = string.Empty;
-    private bool _suppressInputEvents;
-
     private CancellationTokenSource? _launchCts;
-
-    private enum ErrorKind
-    {
-        None,
-        EmptyNickname,
-        LaunchFailed,
-        FolderFailed,
-        SaveFailed,
-    }
-
-    private enum StatusKind
-    {
-        Ready,
-        Launching,
-        Custom,
-        Cancelling,
-        Cancelled,
-    }
+    private Func<bool, string>? _errorTitleFor;
+    private Func<bool, string>? _errorDetailFor;
+    private Func<bool, string>? _statusFor;
 
     public MainWindow(LauncherService service)
     {
         _service = service ?? throw new ArgumentNullException(nameof(service));
-
-        // Load initial state from service
         _russian = _service.Russian;
         _useMicrosoft = _service.UseMicrosoft;
-        _memoryMb = _service.MemoryMb < 0 ? 0 : _service.MemoryMb;
+        _memoryMb = Math.Max(0, _service.MemoryMb);
 
-        // Window configuration — compact, cozy, game-like proportions (2x scale of 430x260 pixel art)
         Width = 640;
-        Height = 380;
+        Height = 400;
         MinWidth = 560;
         MinHeight = 340;
-        CanResize = true;
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
-        Background = UiTheme.Brush(Color.FromRgb(13, 15, 21));
-        FontFamily = UiTheme.UiFont;
+        Title = Strings.WindowTitle(_russian);
+        try
+        {
+            using var icon = AssetLoader.Open(new Uri("avares://Meowcrafting/UI/Assets/cat-icon.png"));
+            Icon = new WindowIcon(new Bitmap(icon));
+        }
+        catch (Exception e) when (e is System.IO.FileNotFoundException or InvalidOperationException)
+        {
+        }
 
-        // Load embedded assets safely
-        _catIconBitmap = UiTheme.LoadBitmap("cat-icon.png");
-
-        if (_catIconBitmap != null)
-            Icon = new WindowIcon(_catIconBitmap);
-
-        // Register deterministic button/input styles (zero FluentTheme wash)
-        UiTheme.InstallWindowStyles(this);
-        UiTheme.AddActiveTextStyles(this);
+        bool windows = OperatingSystem.IsWindows();
+        if (windows)
+        {
+            // Mica on Windows 11, acrylic on Windows 10, solid colour otherwise.
+            ExtendClientAreaToDecorationsHint = true;
+            ExtendClientAreaTitleBarHeightHint = TitleBarHeight;
+            TransparencyLevelHint = new[] { WindowTransparencyLevel.Mica, WindowTransparencyLevel.AcrylicBlur, WindowTransparencyLevel.None };
+            Background = Brushes.Transparent;
+            PropertyChanged += (_, e) =>
+            {
+                if (e.Property == ActualTransparencyLevelProperty) ApplyBackdropFallback();
+            };
+        }
+        else
+        {
+            Background = new SolidColorBrush(Color.FromRgb(32, 32, 32));
+        }
 
         var root = new Grid();
 
-        // ─────────────────────────────────────────────────────────────────
-        // Layer 2: Animated pixel snowfall + twinkling stars + lantern glow
-        // ─────────────────────────────────────────────────────────────────
-        _snowfall = new SnowfallOverlay();
+        _snowfall = new SnowfallOverlay { IsHitTestVisible = false };
         root.Children.Add(_snowfall);
 
-        // ─────────────────────────────────────────────────────────────────
-        // Layer 3: Main layout (minimal top bar, hero logo, toast, dock)
-        // ─────────────────────────────────────────────────────────────────
         var layout = new Grid
         {
             RowDefinitions = new RowDefinitions("Auto,*,Auto,Auto"),
+            Margin = new Thickness(32, windows ? TitleBarHeight + 4 : 20, 20, 24),
         };
 
-        // ── Row 0: name on the left, Rules + settings on the right ────────
-        var topBar = new Grid
-        {
-            ColumnDefinitions = new ColumnDefinitions("*,Auto,Auto"),
-            Margin = new Thickness(28, 22, 16, 0),
-        };
-        topBar.Children.Add(new TextBlock
+        // Header: name on the left, Rules and Settings on the right.
+        var header = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto,Auto") };
+        header.Children.Add(new TextBlock
         {
             Text = "Meowcrafting",
-            FontSize = 30,
-            FontWeight = FontWeight.Bold,
-            Foreground = UiTheme.Brush(UiTheme.TextPrimary),
+            FontSize = 28,
+            FontWeight = FontWeight.SemiBold,
+            FontFamily = windows ? new FontFamily("Segoe UI Variable Display, Segoe UI") : FontFamily.Default,
             VerticalAlignment = VerticalAlignment.Center,
         });
-
-        _rulesButton = UiTheme.CreateStyledButton("link-btn", new Thickness(8, 6), 12.5, FontWeight.Normal, UiTheme.TextSecondary,
-            vAlign: VerticalAlignment.Center);
-        _rulesButton.Click += (_, _) => OpenRules();
-        Grid.SetColumn(_rulesButton, 1);
-        topBar.Children.Add(_rulesButton);
-
-        _langToggleButton = UiTheme.CreateStyledButton("icon-btn", new Thickness(6, 4), 11, FontWeight.SemiBold, UiTheme.TextSecondary);
-        _langToggleButton.Click += (_, _) => SetLanguage(!_russian); // language lives in Settings; kept for state sync
-
-        _settingsButton = UiTheme.CreateStyledButton("icon-btn", new Thickness(7, 6), 12, FontWeight.Normal, UiTheme.TextSecondary,
-            vAlign: VerticalAlignment.Center);
-        _settingsButton.Content = BuildGearIcon();
+        _rulesLink = new HyperlinkButton
+        {
+            NavigateUri = new Uri(RulesUrl),
+            Foreground = new SolidColorBrush(Color.FromArgb(200, 255, 255, 255)),
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        Grid.SetColumn(_rulesLink, 1);
+        header.Children.Add(_rulesLink);
+        _settingsButton = new Button
+        {
+            Content = GearIcon(windows),
+            Background = Brushes.Transparent,
+            BorderThickness = new Thickness(0),
+            Padding = new Thickness(8),
+            Margin = new Thickness(4, 0, 0, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+        };
         _settingsButton.Click += (_, _) => OpenSettings();
         Grid.SetColumn(_settingsButton, 2);
-        topBar.Children.Add(_settingsButton);
-        Grid.SetRow(topBar, 0);
-        layout.Children.Add(topBar);
+        header.Children.Add(_settingsButton);
+        layout.Children.Add(header);
 
-        // ── Row 2: error toast (only on error) ───────────────────────────
-        _errorBanner = new Border
+        // Error bar (Windows InfoBar style), shown only on errors.
+        _errorBar = new Border
         {
             IsVisible = false,
-            Margin = new Thickness(28, 0, 28, 10),
             MaxWidth = 460,
             HorizontalAlignment = HorizontalAlignment.Left,
-            Background = UiTheme.Brush(UiTheme.ErrorBg),
-            CornerRadius = new CornerRadius(0),
-            Padding = new Thickness(12, 8, 6, 8),
+            Margin = new Thickness(0, 0, 0, 12),
+            Padding = new Thickness(14, 10, 6, 10),
+            CornerRadius = new CornerRadius(4),
+            Background = new SolidColorBrush(Color.FromRgb(68, 39, 38)),
+            BorderBrush = new SolidColorBrush(Color.FromArgb(25, 0, 0, 0)),
+            BorderThickness = new Thickness(1),
         };
-        var errorGrid = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
-        var errorTextStack = new StackPanel { Spacing = 1, VerticalAlignment = VerticalAlignment.Center };
-        _errorTitleText = new TextBlock
+        var errorGrid = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto") };
+        errorGrid.Children.Add(new Border
         {
-            FontFamily = UiTheme.UiFont,
-            FontSize = 12,
-            FontWeight = FontWeight.SemiBold,
-            Foreground = UiTheme.Brush(UiTheme.TextPrimary),
-        };
-        _errorMessageText = new SelectableTextBlock
+            Width = 16,
+            Height = 16,
+            CornerRadius = new CornerRadius(8),
+            Background = new SolidColorBrush(Color.FromRgb(255, 153, 164)),
+            Margin = new Thickness(0, 2, 12, 0),
+            VerticalAlignment = VerticalAlignment.Top,
+            Child = new TextBlock
+            {
+                Text = "!",
+                FontSize = 11,
+                FontWeight = FontWeight.Bold,
+                Foreground = Brushes.Black,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+            },
+        });
+        var errorText = new StackPanel { Spacing = 2 };
+        _errorTitle = new TextBlock { FontWeight = FontWeight.SemiBold };
+        _errorMessage = new SelectableTextBlock { TextWrapping = TextWrapping.Wrap };
+        errorText.Children.Add(_errorTitle);
+        errorText.Children.Add(_errorMessage);
+        Grid.SetColumn(errorText, 1);
+        errorGrid.Children.Add(errorText);
+        var errorClose = new Button
         {
-            FontFamily = UiTheme.UiFont,
-            FontSize = 11.5,
-            Foreground = UiTheme.Brush(UiTheme.ErrorText),
-            TextWrapping = TextWrapping.Wrap,
+            Content = windows
+                ? new TextBlock { Text = "\uE711", FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"), FontSize = 12 }
+                : "×",
+            Background = Brushes.Transparent,
+            BorderThickness = new Thickness(0),
+            Padding = new Thickness(8, 6),
+            VerticalAlignment = VerticalAlignment.Top,
         };
-        errorTextStack.Children.Add(_errorTitleText);
-        errorTextStack.Children.Add(_errorMessageText);
-        errorGrid.Children.Add(errorTextStack);
-        _errorDismissButton = UiTheme.CreateStyledButton("toast-close", new Thickness(7, 0), 14, FontWeight.Normal, UiTheme.ErrorText,
-            hAlign: HorizontalAlignment.Right, vAlign: VerticalAlignment.Top);
-        _errorDismissButton.Content = "×";
-        _errorDismissButton.Click += (_, _) => ClearError();
-        Grid.SetColumn(_errorDismissButton, 1);
-        errorGrid.Children.Add(_errorDismissButton);
-        _errorBanner.Child = errorGrid;
-        Grid.SetRow(_errorBanner, 2);
-        layout.Children.Add(_errorBanner);
+        errorClose.Click += (_, _) => ClearError();
+        Grid.SetColumn(errorClose, 2);
+        errorGrid.Children.Add(errorClose);
+        _errorBar.Child = errorGrid;
+        Grid.SetRow(_errorBar, 2);
+        layout.Children.Add(_errorBar);
 
-        // ── Row 3: nickname + play ───────────────────────────────────────
-        var bottom = new StackPanel
-        {
-            Spacing = 8,
-            Width = 440,
-            Margin = new Thickness(28, 0, 28, 26),
-            HorizontalAlignment = HorizontalAlignment.Left,
-        };
+        // Account, name and Play.
+        var bottom = new StackPanel { Spacing = 10, Width = 420, HorizontalAlignment = HorizontalAlignment.Left };
 
-        // Status + progress: visible only while launching.
-        _statusPanel = new StackPanel { Spacing = 5, IsVisible = false };
-        var statusRow = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
-        _statusText = new TextBlock
-        {
-            FontFamily = UiTheme.UiFont,
-            FontSize = 11.5,
-            Foreground = UiTheme.Brush(UiTheme.TextSecondary),
-            TextTrimming = TextTrimming.CharacterEllipsis,
-            Margin = new Thickness(0, 0, 8, 0),
-        };
-        statusRow.Children.Add(_statusText);
-        _percentText = new TextBlock
-        {
-            FontFamily = UiTheme.UiFont,
-            FontSize = 11.5,
-            Foreground = UiTheme.Brush(UiTheme.TextSecondary),
-            IsVisible = false,
-        };
-        Grid.SetColumn(_percentText, 1);
-        statusRow.Children.Add(_percentText);
-        _statusPanel.Children.Add(statusRow);
-        _progressBar = new PixelProgressBar();
+        _nicknameTab = new TabStripItem { FontSize = 14, MinHeight = 32, Padding = new Thickness(0, 0, 16, 0) };
+        _microsoftTab = new TabStripItem { FontSize = 14, MinHeight = 32, Padding = new Thickness(0, 0, 16, 0) };
+        _accountTabs = new TabStrip { HorizontalAlignment = HorizontalAlignment.Left };
+        _accountTabs.Items.Add(_nicknameTab);
+        _accountTabs.Items.Add(_microsoftTab);
+        _accountTabs.SelectedIndex = _useMicrosoft ? 1 : 0;
+        _accountTabs.SelectionChanged += (_, _) => SetAccountMode(_accountTabs.SelectedIndex == 1);
+        bottom.Children.Add(_accountTabs);
+
+        _statusPanel = new StackPanel { Spacing = 6, IsVisible = false };
+        _statusText = new TextBlock { FontSize = 12, Opacity = 0.8, TextTrimming = TextTrimming.CharacterEllipsis };
+        _progressBar = new ProgressBar { Minimum = 0, Maximum = 1, MinWidth = 0 };
+        _statusPanel.Children.Add(_statusText);
         _statusPanel.Children.Add(_progressBar);
         bottom.Children.Add(_statusPanel);
 
-        _offlineTabButton = UiTheme.CreateStyledButton("seg-btn", new Thickness(14, 5), 12, FontWeight.Normal, UiTheme.TextSecondary);
-        _offlineTabButton.Click += (_, _) => SetAccountMode(useMicrosoft: false);
-        _microsoftTabButton = UiTheme.CreateStyledButton("seg-btn", new Thickness(14, 5), 12, FontWeight.Normal, UiTheme.TextSecondary);
-        _microsoftTabButton.Click += (_, _) => SetAccountMode(useMicrosoft: true);
-        var accountSwitch = UiTheme.Segmented(_offlineTabButton, _microsoftTabButton);
-        accountSwitch.Width = 220;
-        accountSwitch.HorizontalAlignment = HorizontalAlignment.Left;
-        bottom.Children.Add(accountSwitch);
-
-        var mainRow = new Grid { ColumnDefinitions = new ColumnDefinitions("*,8,Auto") };
-        var accountHost = new Grid();
-
+        var row = new Grid { ColumnDefinitions = new ColumnDefinitions("*,8,Auto") };
         _nicknameInput = new TextBox
         {
-            Height = 40,
-            FontSize = 14,
-            Padding = new Thickness(12, 0),
-            VerticalContentAlignment = VerticalAlignment.Center,
             MaxLength = 16,
+            VerticalContentAlignment = VerticalAlignment.Center,
+            Text = _service.Nickname ?? "",
         };
-        _nicknameInput.Classes.Add("pixel-input");
-        _suppressInputEvents = true;
-        _nicknameInput.Text = _service.Nickname ?? string.Empty;
-        _suppressInputEvents = false;
-        _nicknameInput.TextChanged += OnNicknameTextChanged;
-        _nicknameInput.LostFocus += (_, _) => SaveNicknameSilently();
+        _nicknameInput.TextChanged += (_, _) => _service.Nickname = (_nicknameInput.Text ?? "").Trim();
+        _nicknameInput.LostFocus += (_, _) => TrySave();
         _nicknameInput.KeyDown += async (_, e) =>
         {
-            if (e.Key == Key.Enter && !_isLaunching)
-            {
-                e.Handled = true;
-                await StartLaunchAsync();
-            }
+            if (e.Key == Key.Enter && !_isLaunching) { e.Handled = true; await StartLaunchAsync(); }
         };
-        accountHost.Children.Add(_nicknameInput);
+        row.Children.Add(_nicknameInput);
 
-        _microsoftCard = new Border
+        _microsoftNoteText = new TextBlock
         {
-            Height = 40,
-            Background = UiTheme.Brush(UiTheme.InputBg),
-            CornerRadius = new CornerRadius(0),
-            Padding = new Thickness(12, 0),
-            IsVisible = false,
-        };
-        var msRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, VerticalAlignment = VerticalAlignment.Center };
-        msRow.Children.Add(BuildMicrosoftIcon());
-        _microsoftTitleText = new TextBlock
-        {
-            FontFamily = UiTheme.UiFont,
-            FontSize = 13,
-            Foreground = UiTheme.Brush(UiTheme.TextPrimary),
             VerticalAlignment = VerticalAlignment.Center,
+            Opacity = 0.8,
             TextTrimming = TextTrimming.CharacterEllipsis,
         };
-        _microsoftHintText = new TextBlock(); // shown as tooltip
-        msRow.Children.Add(_microsoftTitleText);
-        _microsoftCard.Child = msRow;
-        accountHost.Children.Add(_microsoftCard);
-        mainRow.Children.Add(accountHost);
+        _microsoftNote = new Border { IsVisible = false, MinHeight = 32, Child = _microsoftNoteText };
+        row.Children.Add(_microsoftNote);
 
-        var actionHost = new Grid();
-        _playButton = UiTheme.CreateStyledButton("play-btn", new Thickness(22, 0), 14, FontWeight.Bold, UiTheme.TextPrimary,
-            hAlign: HorizontalAlignment.Stretch, vAlign: VerticalAlignment.Stretch);
-        _playButton.MinWidth = 120;
-        _playButton.Height = 40;
+        _playButton = new Button
+        {
+            MinWidth = 120,
+            HorizontalContentAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Stretch,
+        };
+        _playButton.Classes.Add("accent");
         _playButton.Click += async (_, _) => await StartLaunchAsync();
-        actionHost.Children.Add(_playButton);
-        _cancelButton = UiTheme.CreateStyledButton("cancel-btn", new Thickness(18, 0), 13, FontWeight.SemiBold, UiTheme.TextPrimary,
-            hAlign: HorizontalAlignment.Stretch, vAlign: VerticalAlignment.Stretch);
-        _cancelButton.MinWidth = 120;
-        _cancelButton.Height = 40;
-        _cancelButton.IsVisible = false;
+        _cancelButton = new Button
+        {
+            MinWidth = 120,
+            HorizontalContentAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Stretch,
+            IsVisible = false,
+        };
         _cancelButton.Click += (_, _) => CancelLaunch();
-        actionHost.Children.Add(_cancelButton);
-        Grid.SetColumn(actionHost, 2);
-        mainRow.Children.Add(actionHost);
-        bottom.Children.Add(mainRow);
-
-        _ramBadgeButton = new Button { IsVisible = false }; // RAM is configured in Settings only
+        var actions = new Grid();
+        actions.Children.Add(_playButton);
+        actions.Children.Add(_cancelButton);
+        Grid.SetColumn(actions, 2);
+        row.Children.Add(actions);
+        bottom.Children.Add(row);
 
         Grid.SetRow(bottom, 3);
         layout.Children.Add(bottom);
-
         root.Children.Add(layout);
 
-        // ─────────────────────────────────────────────────────────────────
-        // Layer 4: In-window modal Settings overlay
-        // ─────────────────────────────────────────────────────────────────
-        _settingsOverlay = new SettingsOverlay(
+        _settings = new SettingsDialog(
             onLanguageChanged: SetLanguage,
-            onMemoryChanged: SetMemoryMb,
-            onJvmArgsChanged: args => { _service.JvmArgs = args; TrySaveSettings(); },
-            onOpenFolder: OpenDataFolder,
+            onMemoryChanged: mb => { _memoryMb = mb; _service.MemoryMb = mb; TrySave(); },
+            onJvmArgsChanged: args => { _service.JvmArgs = args; TrySave(); },
+            onOpenFolder: () => Try(_service.OpenFolder, Strings.ErrorPrefixFolder),
             onClosed: () => _settingsButton.Focus());
-        root.Children.Add(_settingsOverlay);
+        root.Children.Add(_settings);
 
         Content = root;
-
-        // Keyboard shortcuts (Esc closes settings or dismisses error)
-        KeyDown += OnWindowKeyDown;
-        Closed += OnWindowClosed;
-
-        // Apply initial state & localization
-        UpdateAccountModeUi();
-        ApplyLocalization();
-        UpdateStatusUi();
-    }
-
-    private void OnWindowKeyDown(object? sender, KeyEventArgs e)
-    {
-        if (e.Key != Key.Escape) return;
-
-        if (_settingsOverlay.IsVisible)
-        {
-            _settingsOverlay.TryApplyAndClose();
-            e.Handled = true;
-        }
-        else if (_errorBanner.IsVisible)
-        {
-            ClearError();
-            e.Handled = true;
-        }
-    }
-
-    private void OnWindowClosed(object? sender, EventArgs e)
-    {
-        _snowfall.Stop();
-        try
+        KeyDown += OnKeyDown;
+        Closed += (_, _) =>
         {
             _launchCts?.Cancel();
-            _launchCts?.Dispose();
-            _launchCts = null;
-        }
-        catch
-        {
-            // Ignore disposal races on shutdown
-        }
+            _snowfall.Stop();
+        };
 
-        _catIconBitmap?.Dispose();
-    }
-
-    private void OpenSettings()
-    {
-        if (_isLaunching) return;
-        _settingsOverlay.Open(_russian, _memoryMb, _service.JvmArgs ?? string.Empty);
-    }
-
-    private void SetLanguage(bool russian)
-    {
-        _russian = russian;
-        _service.Russian = russian;
+        UpdateAccountUi();
         ApplyLocalization();
-        TrySaveSettings();
     }
 
-    private void SetMemoryMb(int memoryMb)
+    private void ApplyBackdropFallback()
     {
-        _memoryMb = memoryMb < 0 ? 0 : memoryMb;
-        _service.MemoryMb = _memoryMb;
-        _ramBadgeButton.Content = Strings.FormatRamBadge(_memoryMb, _russian);
-        TrySaveSettings();
+        // No Mica/acrylic available (older Windows, transparency off): use the Windows dark base colour.
+        Background = ActualTransparencyLevel == WindowTransparencyLevel.None
+            ? new SolidColorBrush(Color.FromRgb(32, 32, 32))
+            : Brushes.Transparent;
     }
 
-    private void SetAccountMode(bool useMicrosoft)
+    private static Control GearIcon(bool windows)
     {
-        if (_isLaunching) return;
-        _useMicrosoft = useMicrosoft;
-        _service.UseMicrosoft = useMicrosoft;
-        UpdateAccountModeUi();
-        ClearErrorIfKind(ErrorKind.EmptyNickname);
-        TrySaveSettings();
-    }
-
-    private void OnNicknameTextChanged(object? sender, TextChangedEventArgs e)
-    {
-        if (_suppressInputEvents) return;
-        _service.Nickname = (_nicknameInput.Text ?? string.Empty).Trim();
-        if (!string.IsNullOrWhiteSpace(_service.Nickname))
-            ClearErrorIfKind(ErrorKind.EmptyNickname);
-    }
-
-    private void SaveNicknameSilently()
-    {
-        _service.Nickname = (_nicknameInput.Text ?? string.Empty).Trim();
-        TrySaveSettings();
-    }
-
-    private void OpenDataFolder()
-    {
-        try
-        {
-            _service.OpenFolder();
-        }
-        catch (Exception ex)
-        {
-            ShowError(ErrorKind.FolderFailed, ExtractMessage(ex));
-        }
-    }
-
-    private void TrySaveSettings()
-    {
-        try
-        {
-            _service.SaveSettings();
-        }
-        catch (Exception ex)
-        {
-            ShowError(ErrorKind.SaveFailed, ExtractMessage(ex));
-        }
-    }
-
-    private async Task StartLaunchAsync()
-    {
-        if (_isLaunching) return;
-
-        var trimmedNick = (_nicknameInput.Text ?? string.Empty).Trim();
-        if (!_useMicrosoft && string.IsNullOrWhiteSpace(trimmedNick))
-        {
-            ShowError(ErrorKind.EmptyNickname, string.Empty);
-            _nicknameInput.Focus();
-            return;
-        }
-
-        // Sync service state before launching
-        _service.Russian = _russian;
-        _service.UseMicrosoft = _useMicrosoft;
-        _service.MemoryMb = _memoryMb;
-        _service.Nickname = trimmedNick;
-
-        try
-        {
-            _service.SaveSettings();
-        }
-        catch (Exception ex)
-        {
-            ShowError(ErrorKind.SaveFailed, ExtractMessage(ex));
-            // Keep going only if user fixes; actually aborting prevents launching with stale state
-            return;
-        }
-
-        ClearError();
-        _isLaunching = true;
-        _isCancelling = false;
-        _launchCts?.Dispose();
-        _launchCts = new CancellationTokenSource();
-        var token = _launchCts.Token;
-
-        SetLaunchControlsEnabled(false);
-        _statusKind = StatusKind.Launching;
-        _customStatusMessage = string.Empty;
-        _percentText.IsVisible = false;
-        _statusPanel.IsVisible = true;
-        _progressBar.SetState(active: true, fraction: null);
-        UpdateStatusUi();
-
-        var progress = new UiProgress<LaunchProgress>(report =>
-        {
-            if (!_isLaunching || _isCancelling) return;
-
-            if (!string.IsNullOrWhiteSpace(report.Message))
-            {
-                _statusKind = StatusKind.Custom;
-                _customStatusMessage = report.Message;
-            }
-
-            if (report.Fraction.HasValue)
-            {
-                var clamped = Math.Clamp(report.Fraction.Value, 0.0, 1.0);
-                _progressBar.SetState(active: true, fraction: clamped);
-                _percentText.Text = $"{(int)Math.Round(clamped * 100)}%";
-                _percentText.IsVisible = true;
-            }
-            else
-            {
-                _progressBar.SetState(active: true, fraction: null);
-                _percentText.IsVisible = false;
-            }
-
-            UpdateStatusUi();
-        });
-
-        try
-        {
-            await _service.PlayAsync(progress, token);
-            _statusKind = StatusKind.Ready;
-            _customStatusMessage = string.Empty;
-        }
-        catch (OperationCanceledException)
-        {
-            _statusKind = StatusKind.Cancelled;
-            _customStatusMessage = string.Empty;
-        }
-        catch (Exception ex)
-        {
-            _statusKind = StatusKind.Ready;
-            _customStatusMessage = string.Empty;
-            ShowError(ErrorKind.LaunchFailed, ExtractMessage(ex));
-        }
-        finally
-        {
-            _isLaunching = false;
-            _isCancelling = false;
-            _launchCts?.Dispose();
-            _launchCts = null;
-
-            _progressBar.SetState(active: false, fraction: null);
-            _percentText.IsVisible = false;
-            _statusPanel.IsVisible = _statusKind is StatusKind.Cancelled;
-            SetLaunchControlsEnabled(true);
-            UpdateStatusUi();
-        }
-    }
-
-    private void CancelLaunch()
-    {
-        if (!_isLaunching || _isCancelling) return;
-
-        _isCancelling = true;
-        _cancelButton.IsEnabled = false;
-        _statusKind = StatusKind.Cancelling;
-        UpdateStatusUi();
-
-        try
-        {
-            _launchCts?.Cancel();
-        }
-        catch
-        {
-            // Ignore cancellation races
-        }
-    }
-
-    private void SetLaunchControlsEnabled(bool idle)
-    {
-        _playButton.IsVisible = idle;
-        _cancelButton.IsVisible = !idle;
-        _cancelButton.IsEnabled = !idle;
-
-        _offlineTabButton.IsEnabled = idle;
-        _microsoftTabButton.IsEnabled = idle;
-        _nicknameInput.IsEnabled = idle;
-        _settingsButton.IsEnabled = idle;
-        _langToggleButton.IsEnabled = true; // Allow instant language switch anytime
-        _ramBadgeButton.IsEnabled = idle;
-    }
-
-    private void UpdateAccountModeUi()
-    {
-        _offlineTabButton.Classes.Set("active", !_useMicrosoft);
-        _microsoftTabButton.Classes.Set("active", _useMicrosoft);
-        _nicknameInput.IsVisible = !_useMicrosoft;
-        _microsoftCard.IsVisible = _useMicrosoft;
-    }
-
-    private void ApplyLocalization()
-    {
-        Title = Strings.WindowTitle(_russian);
-        _langToggleButton.Content = _russian ? "RU" : "EN";
-        ToolTip.SetTip(_langToggleButton, Strings.LangSwitchTooltip(_russian));
-        ToolTip.SetTip(_settingsButton, Strings.SettingsButtonTooltip(_russian));
-        _rulesButton.Content = Strings.Rules(_russian);
-
-        _offlineTabButton.Content = Strings.OfflineTab(_russian);
-        _microsoftTabButton.Content = Strings.MicrosoftTab(_russian);
-        _nicknameInput.Watermark = Strings.NicknamePlaceholder(_russian);
-        ToolTip.SetTip(_nicknameInput, Strings.NicknameTooltip(_russian));
-        _microsoftTitleText.Text = Strings.MicrosoftReady(_russian);
-        ToolTip.SetTip(_microsoftCard, Strings.MicrosoftHint(_russian));
-
-        _playButton.Content = Strings.Play(_russian);
-        _cancelButton.Content = Strings.Cancel(_russian);
-        _ramBadgeButton.Content = Strings.FormatRamBadge(_memoryMb, _russian);
-        ToolTip.SetTip(_ramBadgeButton, Strings.RamChipTooltip(_russian));
-        ToolTip.SetTip(_errorDismissButton, Strings.DismissTooltip(_russian));
-
-        if (_settingsOverlay.IsVisible)
-            _settingsOverlay.ApplyLocalization(_russian);
-
-        UpdateStatusUi();
-        if (_hasActiveError)
-            RenderErrorBanner();
-    }
-
-    private void UpdateStatusUi()
-    {
-        var text = _statusKind switch
-        {
-            StatusKind.Ready => Strings.ReadyStatus(_russian),
-            StatusKind.Launching => Strings.LaunchingStatus(_russian),
-            StatusKind.Custom => _customStatusMessage,
-            StatusKind.Cancelling => Strings.Cancelling(_russian),
-            StatusKind.Cancelled => Strings.CancelledStatus(_russian),
-            _ => Strings.ReadyStatus(_russian),
-        };
-        _statusText.Text = text;
-        ToolTip.SetTip(_statusText, text);
-
-        _statusText.Foreground = _statusKind switch
-        {
-            StatusKind.Cancelled => UiTheme.Brush(UiTheme.GoldSoft),
-            StatusKind.Launching or StatusKind.Custom => UiTheme.Brush(UiTheme.TextPrimary),
-            _ => UiTheme.Brush(UiTheme.TextSecondary),
-        };
-    }
-
-    private void ShowError(ErrorKind kind, string detail)
-    {
-        _hasActiveError = true;
-        _errorKind = kind;
-        _errorDetail = detail;
-        RenderErrorBanner();
-        _errorBanner.IsVisible = true;
-    }
-
-    private void RenderErrorBanner()
-    {
-        if (_errorKind == ErrorKind.EmptyNickname)
-        {
-            _errorTitleText.Text = Strings.ErrorPrefixLaunch(_russian);
-            _errorMessageText.Text = Strings.ErrorEmptyNickname(_russian);
-            return;
-        }
-
-        _errorTitleText.Text = _errorKind switch
-        {
-            ErrorKind.FolderFailed => Strings.ErrorPrefixFolder(_russian),
-            ErrorKind.SaveFailed => Strings.ErrorPrefixSave(_russian),
-            _ => Strings.ErrorPrefixLaunch(_russian),
-        };
-        _errorMessageText.Text = string.IsNullOrWhiteSpace(_errorDetail)
-            ? Strings.ErrorUnknown(_russian)
-            : _errorDetail;
-    }
-
-    private void ClearError()
-    {
-        _hasActiveError = false;
-        _errorKind = ErrorKind.None;
-        _errorDetail = string.Empty;
-        _errorBanner.IsVisible = false;
-    }
-
-    private void ClearErrorIfKind(ErrorKind kind)
-    {
-        if (_hasActiveError && _errorKind == kind)
-            ClearError();
-    }
-
-    private string ExtractMessage(Exception ex) =>
-        string.IsNullOrWhiteSpace(ex.Message) ? Strings.ErrorUnknown(_russian) : ex.Message.Trim();
-
-    private static Control BuildGearIcon()
-    {
+        if (windows)
+            return new TextBlock { Text = "\uE713", FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"), FontSize = 16 };
         return new Avalonia.Controls.Shapes.Path
         {
             Data = Geometry.Parse(
@@ -711,54 +306,181 @@ public sealed class MainWindow : Window
                 "L7.44,17.94C7.96,18.34 8.5,18.68 9.13,18.93L9.5,21.58C9.54,21.82 9.75,22 10,22H14" +
                 "C14.25,22 14.46,21.82 14.5,21.58L14.87,18.93C15.5,18.67 16.04,18.34 16.56,17.94L19.05,18.95" +
                 "C19.27,19.03 19.54,18.95 19.66,18.73L21.66,15.27C21.78,15.05 21.73,14.78 21.54,14.63L19.43,12.97Z"),
-            Fill = UiTheme.Brush(UiTheme.TextPrimary),
-            Width = 15,
-            Height = 15,
+            Fill = Brushes.White,
+            Width = 16,
+            Height = 16,
             Stretch = Stretch.Uniform,
-            HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Center,
         };
     }
 
-    private static Control BuildMicrosoftIcon()
+    private void OnKeyDown(object? sender, KeyEventArgs e)
     {
-        var grid = new Grid
-        {
-            Width = 14,
-            Height = 14,
-            RowDefinitions = new RowDefinitions("*,*"),
-            ColumnDefinitions = new ColumnDefinitions("*,*"),
-            VerticalAlignment = VerticalAlignment.Center,
-        };
-        var tl = new Border { Background = UiTheme.Brush(Color.FromRgb(242, 80, 34)), Margin = new Thickness(0, 0, 1, 1) };
-        var tr = new Border { Background = UiTheme.Brush(Color.FromRgb(127, 186, 0)), Margin = new Thickness(1, 0, 0, 1) };
-        var bl = new Border { Background = UiTheme.Brush(Color.FromRgb(0, 164, 239)), Margin = new Thickness(0, 1, 1, 0) };
-        var br = new Border { Background = UiTheme.Brush(Color.FromRgb(255, 185, 0)), Margin = new Thickness(1, 1, 0, 0) };
-
-        Grid.SetRow(tl, 0); Grid.SetColumn(tl, 0);
-        Grid.SetRow(tr, 0); Grid.SetColumn(tr, 1);
-        Grid.SetRow(bl, 1); Grid.SetColumn(bl, 0);
-        Grid.SetRow(br, 1); Grid.SetColumn(br, 1);
-
-        grid.Children.Add(tl);
-        grid.Children.Add(tr);
-        grid.Children.Add(bl);
-        grid.Children.Add(br);
-        return grid;
+        if (e.Key != Key.Escape) return;
+        if (_settings.IsVisible) _settings.TryApplyAndClose();
+        else ClearError();
+        e.Handled = true;
     }
 
-    private sealed class UiProgress<T> : IProgress<T>
+    private void OpenSettings()
     {
-        private readonly Action<T> _handler;
+        ClearError();
+        _settings.Open(_russian, _memoryMb, _service.JvmArgs ?? string.Empty);
+    }
 
-        public UiProgress(Action<T> handler) => _handler = handler;
+    private void SetLanguage(bool russian)
+    {
+        _russian = russian;
+        _service.Russian = russian;
+        TrySave();
+        ApplyLocalization();
+    }
 
-        public void Report(T value)
+    private void SetAccountMode(bool useMicrosoft)
+    {
+        if (_isLaunching || _useMicrosoft == useMicrosoft) return;
+        _useMicrosoft = useMicrosoft;
+        _service.UseMicrosoft = useMicrosoft;
+        ClearError();
+        UpdateAccountUi();
+        TrySave();
+    }
+
+    private void UpdateAccountUi()
+    {
+        _nicknameInput.IsVisible = !_useMicrosoft;
+        _microsoftNote.IsVisible = _useMicrosoft;
+    }
+
+    private void ApplyLocalization()
+    {
+        Title = Strings.WindowTitle(_russian);
+        _rulesLink.Content = Strings.Rules(_russian);
+        ToolTip.SetTip(_settingsButton, Strings.SettingsButtonTooltip(_russian));
+        _nicknameTab.Content = Strings.OfflineTab(_russian);
+        _microsoftTab.Content = Strings.MicrosoftTab(_russian);
+        _nicknameInput.Watermark = Strings.NicknamePlaceholder(_russian);
+        _microsoftNoteText.Text = Strings.MicrosoftHint(_russian);
+        _playButton.Content = Strings.Play(_russian);
+        _cancelButton.Content = Strings.Cancel(_russian);
+        if (_statusFor != null) _statusText.Text = _statusFor(_russian);
+        if (_errorBar.IsVisible) RenderError();
+        if (_settings.IsVisible) _settings.ApplyLocalization(_russian);
+    }
+
+    private void TrySave() => Try(_service.SaveSettings, Strings.ErrorPrefixSave);
+
+    private void Try(Action action, Func<bool, string> errorTitle)
+    {
+        try { action(); }
+        catch (Exception ex) { ShowError(errorTitle, ex.Message); }
+    }
+
+    private async Task StartLaunchAsync()
+    {
+        if (_isLaunching) return;
+        ClearError();
+        if (!_useMicrosoft && string.IsNullOrWhiteSpace(_nicknameInput.Text))
         {
-            if (Dispatcher.UIThread.CheckAccess())
-                _handler(value);
-            else
-                Dispatcher.UIThread.Post(() => _handler(value));
+            ShowError(Strings.ErrorPrefixLaunch, Strings.ErrorEmptyNickname);
+            _nicknameInput.Focus();
+            return;
         }
+
+        _service.Nickname = (_nicknameInput.Text ?? "").Trim();
+        _service.UseMicrosoft = _useMicrosoft;
+        _service.MemoryMb = _memoryMb;
+        TrySave();
+
+        _isLaunching = true;
+        _isCancelling = false;
+        var cts = new CancellationTokenSource();
+        _launchCts = cts;
+        SetIdle(false);
+        SetStatus(Strings.LaunchingStatus, null);
+
+        // Progress<T> posts back to the UI thread it was created on.
+        var progress = new Progress<LaunchProgress>(p =>
+        {
+            if (!_isLaunching || _isCancelling) return;
+            var message = p.Message;
+            SetStatus(_ => message, p.Fraction);
+        });
+
+        try
+        {
+            await _service.PlayAsync(progress, cts.Token);
+            _progressBar.IsVisible = false;
+        }
+        catch (OperationCanceledException)
+        {
+            SetStatus(Strings.CancelledStatus, null);
+            _progressBar.IsVisible = false;
+        }
+        catch (Exception ex)
+        {
+            _statusPanel.IsVisible = false;
+            _statusFor = null;
+            ShowError(Strings.ErrorPrefixLaunch, ex.Message);
+        }
+        finally
+        {
+            _isLaunching = false;
+            _launchCts = null;
+            cts.Dispose();
+            SetIdle(true);
+        }
+    }
+
+    private void SetStatus(Func<bool, string> text, double? fraction)
+    {
+        _statusFor = text;
+        _statusText.Text = text(_russian);
+        _statusPanel.IsVisible = true;
+        _progressBar.IsVisible = true;
+        _progressBar.IsIndeterminate = fraction is null;
+        if (fraction is { } f) _progressBar.Value = Math.Clamp(f, 0, 1);
+    }
+
+    private void CancelLaunch()
+    {
+        if (!_isLaunching || _isCancelling) return;
+        _isCancelling = true;
+        _cancelButton.IsEnabled = false;
+        SetStatus(Strings.Cancelling, null);
+        try { _launchCts?.Cancel(); } catch (ObjectDisposedException) { }
+    }
+
+    private void SetIdle(bool idle)
+    {
+        _playButton.IsVisible = idle;
+        _cancelButton.IsVisible = !idle;
+        _cancelButton.IsEnabled = !idle;
+        _accountTabs.IsEnabled = idle;
+        _nicknameInput.IsEnabled = idle;
+        _settingsButton.IsEnabled = idle;
+    }
+
+    private void ShowError(Func<bool, string> title, string detail) => ShowError(title, _ => detail);
+
+    private void ShowError(Func<bool, string> title, Func<bool, string> detail)
+    {
+        _errorTitleFor = title;
+        _errorDetailFor = detail;
+        RenderError();
+        _errorBar.IsVisible = true;
+    }
+
+    private void RenderError()
+    {
+        _errorTitle.Text = _errorTitleFor?.Invoke(_russian) ?? "";
+        var detail = _errorDetailFor?.Invoke(_russian) ?? "";
+        _errorMessage.Text = string.IsNullOrWhiteSpace(detail) ? Strings.ErrorUnknown(_russian) : detail;
+    }
+
+    private void ClearError()
+    {
+        _errorBar.IsVisible = false;
+        _errorTitleFor = null;
+        _errorDetailFor = null;
     }
 }
