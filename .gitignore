@@ -1,0 +1,10 @@
+# Only the launcher and release tool are tracked; art, keys and builds stay local.
+/*
+!/.gitignore
+!/README.md
+!/Launcher/
+!/ReleaseTool/
+bin/
+obj/
+*.pem
+Launcher/nuget.config

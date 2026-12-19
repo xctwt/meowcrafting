@@ -1,0 +1,401 @@
+using CmlLib.Core;
+using CmlLib.Core.Auth;
+using CmlLib.Core.FileExtractors;
+using CmlLib.Core.Installer.Forge;
+using CmlLib.Core.Installer.Forge.Versions;
+using CmlLib.Core.Installers;
+using CmlLib.Core.ProcessBuilder;
+using CmlLib.Core.Rules;
+using CmlLib.Core.Version;
+
+namespace Meowcrafting;
+
+public static class GameRunner
+{
+    public const string MinecraftVersion = "1.7.10";
+    public const string ForgeVersion = "10.13.4.1614";
+    public const string ForgeFullVersionId = "1.7.10-Forge10.13.4.1614-1.7.10";
+
+    private const int MinMemoryMb = 512;
+    private const int DefaultMinecraftPort = 25565;
+
+    private static readonly HttpClient SharedHttpClient = CreateHttpClient();
+
+    // LWJGL 2 (Minecraft 1.7.10) must NOT receive -XstartOnFirstThread on macOS,
+    // which CmlLib.Core adds by default for OSX.
+    private static readonly MArgument[] MacOsLegacyJvmArgs =
+    [
+        new("-Xdock:name=Meowcrafting"),
+        new("-XX:+UnlockExperimentalVMOptions"),
+        new("-XX:+UseG1GC"),
+        new("-XX:G1NewSizePercent=20"),
+        new("-XX:G1ReservePercent=20"),
+        new("-XX:MaxGCPauseMillis=50"),
+        new("-XX:G1HeapRegionSize=16M"),
+        new("-Dlog4j2.formatMsgNoLookups=true"),
+        new("-Djava.library.path=${natives_directory}"),
+        new("-cp"),
+        new("${classpath}")
+    ];
+
+    public static async Task RunAsync(
+        string root,
+        string gameDir,
+        int memoryMb,
+        string server,
+        MSession session,
+        IProgress<LaunchProgress> progress,
+        CancellationToken token,
+        IReadOnlyList<string>? extraJvmArgs = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(root);
+        ArgumentException.ThrowIfNullOrWhiteSpace(gameDir);
+        ArgumentNullException.ThrowIfNull(session);
+        token.ThrowIfCancellationRequested();
+
+        var fullRoot = Path.GetFullPath(root);
+        var fullGameDir = Path.GetFullPath(gameDir);
+        var maxRamMb = Math.Max(MinMemoryMb, memoryMb);
+        var minRamMb = Math.Min(1024, maxRamMb);
+        var (serverHost, serverPort) = ParseServerAddress(server);
+
+        Directory.CreateDirectory(fullRoot);
+        Directory.CreateDirectory(fullGameDir);
+
+        var platform = Java8Runtime.DetectPlatform();
+        var rulesContext = Java8Runtime.CreateRulesContext(platform);
+
+        // Phase 1: Ensure Java 8 runtime (0.00 -> 0.25)
+        var javaPath = await Java8Runtime.EnsureAsync(
+            fullRoot,
+            SharedHttpClient,
+            platform,
+            (message, fraction) => ReportScaled(progress, message, fraction, 0.0, 0.25),
+            token).ConfigureAwait(false);
+
+        token.ThrowIfCancellationRequested();
+
+        // Phase 2: Prepare CmlLib launcher using isolated root (without Mojang Java extractor)
+        var mcPath = new MinecraftPath(fullRoot);
+        mcPath.CreateDirs();
+
+        var launcher = CreateLauncher(mcPath, rulesContext);
+
+        // Phase 3: Install Minecraft 1.7.10 + Forge 10.13.4.1614 (0.25 -> 0.65)
+        Report(progress, "Checking Minecraft 1.7.10 and Forge...", 0.25);
+
+        var forgeProgress = new CallbackProgress<InstallerProgressChangedEventArgs>(e =>
+        {
+            var fraction = e.TotalTasks > 0
+                ? Math.Clamp((double)e.ProgressedTasks / e.TotalTasks, 0.0, 1.0)
+                : (double?)null;
+            var label = string.IsNullOrWhiteSpace(e.Name)
+                ? "Installing Forge 1.7.10..."
+                : $"Installing {e.Name}...";
+            ReportScaled(progress, label, fraction, 0.25, 0.65);
+        });
+
+        var forgeOptions = new ForgeInstallOptions
+        {
+            JavaPath = javaPath,
+            RulesContext = rulesContext,
+            RulesEvaluator = launcher.RulesEvaluator,
+            FileProgress = forgeProgress,
+            CancellationToken = token,
+            SkipIfAlreadyInstalled = true
+        };
+
+        var installedVersionId = await InstallForgeWithoutAdAsync(launcher, forgeOptions, token)
+            .ConfigureAwait(false);
+
+        token.ThrowIfCancellationRequested();
+
+        // Phase 4: Verify and install all vanilla + Forge libraries, assets, and log config (0.65 -> 0.90)
+        Report(progress, "Verifying game files and libraries...", 0.65);
+
+        var version = await launcher.GetVersionAsync(installedVersionId, token).ConfigureAwait(false);
+
+        var verifyProgress = new CallbackProgress<InstallerProgressChangedEventArgs>(e =>
+        {
+            var fraction = e.TotalTasks > 0
+                ? Math.Clamp((double)e.ProgressedTasks / e.TotalTasks, 0.0, 1.0)
+                : (double?)null;
+            var label = string.IsNullOrWhiteSpace(e.Name)
+                ? "Downloading game files..."
+                : $"Checking {e.Name}...";
+            ReportScaled(progress, label, fraction, 0.65, 0.90);
+        });
+
+        // Verify the full inheritance chain (vanilla 1.7.10 parent first, then Forge)
+        // so assets, vanilla libs, and platform natives are always complete even when
+        // ForgeInstaller skips re-installing an already-present Forge profile.
+        var versionsToVerify = new List<IVersion>();
+        for (var current = version; current is not null; current = current.ParentVersion)
+        {
+            versionsToVerify.Add(current);
+        }
+        versionsToVerify.Reverse();
+
+        foreach (var ver in versionsToVerify)
+        {
+            await launcher.InstallAsync(ver, verifyProgress, null, token).ConfigureAwait(false);
+        }
+
+        token.ThrowIfCancellationRequested();
+
+        // Phase 5: Extract platform natives & build launch process (0.90 -> 0.98)
+        Report(progress, "Extracting native libraries...", 0.92);
+
+        var launchOption = BuildLaunchOption(
+            mcPath,
+            version,
+            javaPath,
+            fullGameDir,
+            session,
+            maxRamMb,
+            minRamMb,
+            serverHost,
+            serverPort,
+            platform,
+            extraJvmArgs);
+
+        var process = launcher.BuildProcess(version, launchOption);
+        process.StartInfo.WorkingDirectory = fullGameDir;
+        process.StartInfo.UseShellExecute = false;
+
+        token.ThrowIfCancellationRequested();
+
+        // Phase 6: Start the game process (never log arguments/tokens).
+        Report(progress, "Launching Minecraft...", 0.98);
+        bool started;
+        try
+        {
+            started = process.Start();
+        }
+        catch (Exception ex)
+        {
+            process.Dispose();
+            throw new InvalidOperationException($"Failed to start Minecraft process: {ex.Message}");
+        }
+
+        if (!started)
+        {
+            process.Dispose();
+            throw new InvalidOperationException("Failed to start the Minecraft process.");
+        }
+
+        process.Dispose();
+        Report(progress, "Minecraft started.", 1.0);
+    }
+
+    // CmlLib's ForgeInstaller.Install() always opens Forge's adfoc.us page in the
+    // player's browser after installing. This mirrors its InstallerRunner using the
+    // library's public pieces, minus that popup.
+    private static async Task<string> InstallForgeWithoutAdAsync(
+        MinecraftLauncher launcher, ForgeInstallOptions options, CancellationToken token)
+    {
+        var versions = await new ForgeVersionLoader(SharedHttpClient)
+            .GetForgeVersions(MinecraftVersion).ConfigureAwait(false);
+        var forge = versions.FirstOrDefault(v => v.ForgeVersionName == ForgeVersion)
+            ?? throw new InvalidOperationException($"Forge {ForgeVersion} was not found for Minecraft {MinecraftVersion}.");
+        var installer = new ForgeInstallerVersionMapper().CreateInstaller(forge);
+
+        try
+        {
+            await launcher.GetVersionAsync(installer.VersionName, token).ConfigureAwait(false);
+            return installer.VersionName;
+        }
+        catch (KeyNotFoundException)
+        {
+        }
+
+        var vanilla = await launcher.GetVersionAsync(MinecraftVersion, token).ConfigureAwait(false);
+        await launcher.InstallAsync(vanilla, options.FileProgress, options.ByteProgress, token).ConfigureAwait(false);
+        token.ThrowIfCancellationRequested();
+        await installer.Install(launcher.MinecraftPath, launcher.GameInstaller, options).ConfigureAwait(false);
+        token.ThrowIfCancellationRequested();
+        await launcher.GetAllVersionsAsync(token).ConfigureAwait(false);
+        return installer.VersionName;
+    }
+
+    internal static MinecraftLauncher CreateLauncher(MinecraftPath mcPath, RulesEvaluatorContext rulesContext)
+    {
+        var parameters = MinecraftLauncherParameters.CreateDefault(mcPath, SharedHttpClient);
+
+        // We manage Java 8 ourselves via Java8Runtime (Adoptium Temurin x64, including Rosetta 2 support).
+        // Remove Mojang's JavaFileExtractor so CmlLib does not download a second legacy JRE.
+        if (parameters.FileExtractors is not null)
+        {
+            var javaExtractors = parameters.FileExtractors
+                .Where(e => e is JavaFileExtractor or LegacyJavaFileExtractor)
+                .ToList();
+            foreach (var extractor in javaExtractors)
+            {
+                parameters.FileExtractors.Remove(extractor);
+            }
+        }
+
+        var launcher = new MinecraftLauncher(parameters)
+        {
+            RulesContext = rulesContext
+        };
+        return launcher;
+    }
+
+    internal static MLaunchOption BuildLaunchOption(
+        MinecraftPath mcPath,
+        IVersion version,
+        string javaPath,
+        string gameDir,
+        MSession session,
+        int maxRamMb,
+        int minRamMb,
+        string? serverHost,
+        int serverPort,
+        Java8Runtime.PlatformInfo platform,
+        IReadOnlyList<string>? extraJvmArgs = null)
+    {
+        var option = new MLaunchOption
+        {
+            Path = mcPath,
+            StartVersion = version,
+            JavaPath = javaPath,
+            Session = session,
+            MaximumRamMb = maxRamMb,
+            MinimumRamMb = minRamMb,
+            DockName = "Meowcrafting",
+            VersionType = "Meowcrafting",
+            ArgumentDictionary = new Dictionary<string, string>
+            {
+                ["game_directory"] = gameDir
+            }
+        };
+
+        if (!string.IsNullOrEmpty(serverHost))
+        {
+            option.ServerIp = serverHost;
+            option.ServerPort = serverPort;
+        }
+
+        if (extraJvmArgs is { Count: > 0 })
+        {
+            // Player-supplied Java arguments from Settings, appended after the defaults.
+            option.ExtraJvmArguments = extraJvmArgs.Select(a => new MArgument(a)).ToArray();
+        }
+
+        if (OperatingSystem.IsMacOS() || platform.LauncherOsName == LauncherOSRule.OSX)
+        {
+            option.JvmArgumentOverrides = MacOsLegacyJvmArgs;
+        }
+
+        return option;
+    }
+
+    internal static (string? Host, int Port) ParseServerAddress(string? server)
+    {
+        if (string.IsNullOrWhiteSpace(server))
+        {
+            return (null, DefaultMinecraftPort);
+        }
+
+        var trimmed = server.Trim().TrimEnd('/');
+        if (trimmed.Any(char.IsWhiteSpace) || trimmed.Any(char.IsControl))
+        {
+            throw new ArgumentException("Server address must not contain whitespace or control characters.", nameof(server));
+        }
+
+        string host;
+        int port = DefaultMinecraftPort;
+
+        if (trimmed.StartsWith('['))
+        {
+            var closeBracket = trimmed.IndexOf(']');
+            if (closeBracket < 0)
+            {
+                throw new ArgumentException("Invalid IPv6 server address.", nameof(server));
+            }
+
+            host = trimmed[1..closeBracket];
+            var rest = trimmed[(closeBracket + 1)..];
+            if (rest.Length > 0)
+            {
+                if (!rest.StartsWith(':') || !TryParsePort(rest[1..], out port))
+                {
+                    throw new ArgumentException("Invalid server port.", nameof(server));
+                }
+            }
+        }
+        else
+        {
+            var firstColon = trimmed.IndexOf(':');
+            var lastColon = trimmed.LastIndexOf(':');
+            if (firstColon >= 0 && firstColon == lastColon)
+            {
+                host = trimmed[..firstColon];
+                var portText = trimmed[(firstColon + 1)..];
+                if (!TryParsePort(portText, out port))
+                {
+                    throw new ArgumentException("Invalid server port.", nameof(server));
+                }
+            }
+            else
+            {
+                host = trimmed;
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(host))
+        {
+            throw new ArgumentException("Server host cannot be empty.", nameof(server));
+        }
+
+        return (host, port);
+    }
+
+    private static bool TryParsePort(string text, out int port) =>
+        int.TryParse(text, out port) && port is >= 1 and <= 65535;
+
+    private static void ReportScaled(
+        IProgress<LaunchProgress>? progress,
+        string message,
+        double? innerFraction,
+        double rangeStart,
+        double rangeEnd)
+    {
+        if (progress is null)
+        {
+            return;
+        }
+
+        double? scaled = innerFraction.HasValue
+            ? Math.Clamp(rangeStart + Math.Clamp(innerFraction.Value, 0.0, 1.0) * (rangeEnd - rangeStart), 0.0, 1.0)
+            : null;
+        progress.Report(new LaunchProgress(message, scaled));
+    }
+
+    private static void Report(IProgress<LaunchProgress>? progress, string message, double? fraction)
+    {
+        if (progress is null)
+        {
+            return;
+        }
+
+        double? clamped = fraction.HasValue ? Math.Clamp(fraction.Value, 0.0, 1.0) : null;
+        progress.Report(new LaunchProgress(message, clamped));
+    }
+
+    private static HttpClient CreateHttpClient()
+    {
+        var client = new HttpClient
+        {
+            Timeout = TimeSpan.FromMinutes(10)
+        };
+        client.DefaultRequestHeaders.UserAgent.ParseAdd("Meowcrafting-Launcher/0.1");
+        return client;
+    }
+
+    private sealed class CallbackProgress<T>(Action<T> callback) : IProgress<T>
+    {
+        public void Report(T value) => callback(value);
+    }
+}

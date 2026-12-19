@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <AssemblyName>ReleaseTool</AssemblyName>
+    <RootNamespace>Meowcrafting.ReleaseTool</RootNamespace>
+  </PropertyGroup>
+
+  <!-- Share exact manifest models, crypto, path validation, hashing, and filesystem safety with Launcher/Updates. -->
+  <ItemGroup>
+    <Compile Include="..\Launcher\Updates\Hashing.cs" Link="Updates\Hashing.cs" />
+    <Compile Include="..\Launcher\Updates\SafePaths.cs" Link="Updates\SafePaths.cs" />
+    <Compile Include="..\Launcher\Updates\FileSystemSafety.cs" Link="Updates\FileSystemSafety.cs" />
+    <Compile Include="..\Launcher\Updates\ManifestModels.cs" Link="Updates\ManifestModels.cs" />
+    <Compile Include="..\Launcher\Updates\ManifestCrypto.cs" Link="Updates\ManifestCrypto.cs" />
+  </ItemGroup>
+
+</Project>
