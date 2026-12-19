@@ -32,6 +32,11 @@ public sealed class MainWindow : Window
     private readonly TextBox _nicknameInput;
     private readonly Border _microsoftNote;
     private readonly TextBlock _microsoftNoteText;
+    private readonly HyperlinkButton _signOutLink;
+    private readonly StackPanel _signInPanel;
+    private readonly SelectableTextBlock _signInCode;
+    private readonly HyperlinkButton _signInLink;
+    private readonly TextBlock _signInCopied;
     private readonly Button _playButton;
     private readonly Button _cancelButton;
     private readonly StackPanel _statusPanel;
@@ -213,6 +218,24 @@ public sealed class MainWindow : Window
         _statusText = new TextBlock { FontSize = 12, Opacity = 0.8, TextTrimming = TextTrimming.CharacterEllipsis };
         _progressBar = new ProgressBar { Minimum = 0, Maximum = 1, MinWidth = 0 };
         _statusPanel.Children.Add(_statusText);
+
+        // Device-code sign-in: the code, and a link back to the page if the browser tab was closed.
+        _signInPanel = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12, IsVisible = false };
+        _signInCode = new SelectableTextBlock
+        {
+            FontSize = 24,
+            FontWeight = FontWeight.SemiBold,
+            LetterSpacing = 2,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        _signInLink = new HyperlinkButton { VerticalAlignment = VerticalAlignment.Center };
+        if (look == Look.Windows) _signInLink.Foreground = new SolidColorBrush(Color.FromArgb(200, 255, 255, 255));
+        _signInCopied = new TextBlock { FontSize = 12, Opacity = 0.6, VerticalAlignment = VerticalAlignment.Center };
+        _signInPanel.Children.Add(_signInCode);
+        _signInPanel.Children.Add(_signInLink);
+        _signInPanel.Children.Add(_signInCopied);
+        _statusPanel.Children.Add(_signInPanel);
+
         _statusPanel.Children.Add(_progressBar);
         bottom.Children.Add(_statusPanel);
 
@@ -237,7 +260,17 @@ public sealed class MainWindow : Window
             Opacity = 0.8,
             TextTrimming = TextTrimming.CharacterEllipsis,
         };
-        _microsoftNote = new Border { IsVisible = false, MinHeight = 32, Child = _microsoftNoteText };
+        _signOutLink = new HyperlinkButton { VerticalAlignment = VerticalAlignment.Center, Padding = new Thickness(8, 4) };
+        if (look == Look.Windows) _signOutLink.Foreground = new SolidColorBrush(Color.FromArgb(200, 255, 255, 255));
+        _signOutLink.Click += (_, _) =>
+        {
+            _service.SignOutMicrosoft();
+            UpdateAccountUi();
+        };
+        var note = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        note.Children.Add(_microsoftNoteText);
+        note.Children.Add(_signOutLink);
+        _microsoftNote = new Border { IsVisible = false, MinHeight = 32, Child = note };
         row.Children.Add(_microsoftNote);
 
         _playButton = new Button
@@ -355,6 +388,42 @@ public sealed class MainWindow : Window
     {
         _nicknameInput.IsVisible = !_useMicrosoft;
         _microsoftNote.IsVisible = _useMicrosoft;
+        var name = _service.MicrosoftAccountName;
+        _microsoftNoteText.Text = name is null ? Strings.MicrosoftHint(_russian) : Strings.SignedInAs(name, _russian);
+        _signOutLink.Content = Strings.SignOut(_russian);
+        _signOutLink.IsVisible = name is not null;
+    }
+
+    private SignInCode? _shownCode;
+
+    private void ShowSignInCode(SignInCode? code)
+    {
+        _signInPanel.IsVisible = code is not null;
+        _progressBar.IsVisible = code is null;
+        if (code is null || code == _shownCode) return;
+        _shownCode = code;
+        _signInCode.Text = code.Code;
+        _signInLink.Content = Strings.OpenSignInPage(_russian);
+        _signInLink.NavigateUri = new Uri(code.Url);
+        _signInCopied.Text = "";
+        LauncherService.OpenUrl(code.Url);
+        _ = CopyCodeAsync(code.Code);
+    }
+
+    private async Task CopyCodeAsync(string code)
+    {
+        try
+        {
+            if (Clipboard is { } clipboard)
+            {
+                await clipboard.SetTextAsync(code);
+                _signInCopied.Text = Strings.CodeCopied(_russian);
+            }
+        }
+        catch (Exception)
+        {
+            // Clipboard can be unavailable (e.g. Wayland without a portal); the code is on screen anyway.
+        }
     }
 
     private void ApplyLocalization()
@@ -364,7 +433,8 @@ public sealed class MainWindow : Window
         ToolTip.SetTip(_settingsButton, Strings.SettingsButtonTooltip(_russian));
         _accountSwitch.SetLabels(Strings.OfflineTab(_russian), Strings.MicrosoftTab(_russian));
         _nicknameInput.Watermark = Strings.NicknamePlaceholder(_russian);
-        _microsoftNoteText.Text = Strings.MicrosoftHint(_russian);
+        UpdateAccountUi();
+        if (_signInPanel.IsVisible) _signInLink.Content = Strings.OpenSignInPage(_russian);
         _playButton.Content = Strings.Play(_russian);
         _cancelButton.Content = Strings.Cancel(_russian);
         if (_statusFor != null) _statusText.Text = _statusFor(_russian);
@@ -409,6 +479,7 @@ public sealed class MainWindow : Window
             if (!_isLaunching || _isCancelling) return;
             var message = p.Message;
             SetStatus(_ => message, p.Fraction);
+            ShowSignInCode(p.SignIn);
         });
 
         try
@@ -429,6 +500,9 @@ public sealed class MainWindow : Window
         }
         finally
         {
+            _signInPanel.IsVisible = false;
+            _shownCode = null;
+            UpdateAccountUi();
             _isLaunching = false;
             _launchCts = null;
             cts.Dispose();
@@ -461,6 +535,7 @@ public sealed class MainWindow : Window
         _cancelButton.IsVisible = !idle;
         _cancelButton.IsEnabled = !idle;
         _accountSwitch.IsEnabled = idle;
+        _microsoftNote.IsVisible = idle && _useMicrosoft;
         _nicknameInput.IsEnabled = idle;
         _settingsButton.IsEnabled = idle;
     }

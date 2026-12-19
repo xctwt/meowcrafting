@@ -95,7 +95,16 @@ public static class PackUpdater
         string lockPath = Path.Combine(stateDir, "update.lock");
         FileSystemSafety.EnsureFileNotSymlink(lockPath);
 
-        using var lockStream = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        FileStream lockStream;
+        try
+        {
+            lockStream = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        }
+        catch (IOException e) when (File.Exists(lockPath))
+        {
+            throw new PackLockedException(e);
+        }
+        using var lockHandle = lockStream;
 
         string runId = Guid.NewGuid().ToString("N");
         string stagingDir = Path.Combine(stateDir, "staging", runId);
@@ -1080,3 +1089,7 @@ public static class PackUpdater
         public new HttpStatusCode StatusCode { get; }
     }
 }
+
+/// <summary>Another launcher process is installing or updating the same game folder.</summary>
+public sealed class PackLockedException(Exception inner)
+    : IOException("Another Meowcrafting window is already installing or updating the game.", inner);

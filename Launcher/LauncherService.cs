@@ -7,7 +7,7 @@ using CmlLib.Core.Auth;
 
 namespace Meowcrafting;
 
-public sealed record LaunchProgress(string Message, double? Fraction);
+public sealed record LaunchProgress(string Message, double? Fraction, SignInCode? SignIn = null);
 
 /// <summary>Build-time distribution settings, embedded from Assets/channel.json.</summary>
 internal sealed class ChannelConfig
@@ -54,6 +54,8 @@ public sealed partial class LauncherService
 
     private readonly ChannelConfig _channel = ChannelConfig.Load();
     private readonly LauncherSettings _settings = LoadSettings();
+    private MicrosoftLogin? _microsoftLogin;
+    private MicrosoftLogin _microsoft => _microsoftLogin ??= new MicrosoftLogin(_channel.MicrosoftClientId, SettingsDir);
 
     public bool Russian { get => _settings.Russian; set => _settings.Russian = value; }
     public bool UseMicrosoft { get => _settings.UseMicrosoft; set => _settings.UseMicrosoft = value; }
@@ -170,12 +172,27 @@ public sealed partial class LauncherService
         MSession session;
         if (UseMicrosoft)
         {
-            if (string.IsNullOrWhiteSpace(_channel.MicrosoftClientId))
-                throw new InvalidOperationException(Russian
-                    ? "Вход через Microsoft в этой сборке ещё не настроен. Используйте вкладку «Ник»."
-                    : "Microsoft sign-in isn't set up in this build yet. Use the Nickname tab.");
             progress.Report(new LaunchProgress(Russian ? "Вход через Microsoft..." : "Signing in with Microsoft...", null));
-            session = await AccountLogin.MicrosoftAsync(_channel.MicrosoftClientId, SettingsDir, token);
+            try
+            {
+                session = await _microsoft.SignInAsync(code =>
+                {
+                    var url = code.Url.Contains('?') ? code.Url : $"{code.Url}?otc={Uri.EscapeDataString(code.Code)}";
+                    progress.Report(new LaunchProgress(Russian
+                        ? "Подтвердите вход в браузере. Если страница попросит код, введите:"
+                        : "Confirm the sign-in in your browser. If it asks for a code, enter:", null, code with { Url = url }));
+                }, token);
+            }
+            catch (MicrosoftLoginException e)
+            {
+                throw new InvalidOperationException(MicrosoftErrorText(e), e);
+            }
+            catch (HttpRequestException e)
+            {
+                throw new InvalidOperationException(Russian
+                    ? $"Не удалось связаться с Microsoft: {e.Message}"
+                    : $"Couldn't reach Microsoft: {e.Message}", e);
+            }
         }
         else
         {
@@ -187,6 +204,13 @@ public sealed partial class LauncherService
         try
         {
             await PackUpdater.ApplyAsync(_channel.ManifestUrl, _channel.PublicKeyPem, gameDir, packProgress, token);
+        }
+        catch (PackLockedException)
+        {
+            // Never play while another window is rewriting the files.
+            throw new InvalidOperationException(Russian
+                ? "Игра уже устанавливается или обновляется в другом окне Meowcrafting."
+                : "Another Meowcrafting window is already installing or updating the game.");
         }
         catch (Exception e) when (!token.IsCancellationRequested
             && HasCompleteInstall(gameDir))
@@ -204,6 +228,31 @@ public sealed partial class LauncherService
         await GameRunner.RunAsync(root, gameDir, memory, _channel.Server, session, new Scaled(progress, 0.5, 1.0), token,
             SplitArgs(JvmArgs));
     }
+
+    /// <summary>Name of the signed-in Microsoft account, or null.</summary>
+    public string? MicrosoftAccountName => _microsoft.CachedName;
+
+    public void SignOutMicrosoft() => _microsoft.SignOut();
+
+    private string MicrosoftErrorText(MicrosoftLoginException e) => (e.Kind, Russian) switch
+    {
+        (MicrosoftLoginError.Declined, true) => "Вход отменён.",
+        (MicrosoftLoginError.Declined, false) => "Sign-in was cancelled.",
+        (MicrosoftLoginError.Expired, true) => "Время на вход истекло. Нажмите «Играть» ещё раз.",
+        (MicrosoftLoginError.Expired, false) => "The sign-in code expired. Press Play to try again.",
+        (MicrosoftLoginError.NoMinecraft, true) => "На этом аккаунте нет Minecraft: Java Edition. Используйте вкладку «Ник».",
+        (MicrosoftLoginError.NoMinecraft, false) => "This account doesn't own Minecraft: Java Edition. Use the Nickname tab.",
+        (MicrosoftLoginError.NoXboxProfile, true) => "У аккаунта нет профиля Xbox. Войдите один раз на minecraft.net и попробуйте снова.",
+        (MicrosoftLoginError.NoXboxProfile, false) => "This account has no Xbox profile. Sign in once at minecraft.net, then try again.",
+        (MicrosoftLoginError.ChildAccount, true) => "Детский аккаунт: взрослый должен добавить его в семейную группу Microsoft.",
+        (MicrosoftLoginError.ChildAccount, false) => "This is a child account. An adult needs to add it to a Microsoft family group.",
+        (MicrosoftLoginError.AdultVerification, true) => "Xbox требует подтвердить возраст на xbox.com.",
+        (MicrosoftLoginError.AdultVerification, false) => "Xbox needs age verification on xbox.com first.",
+        (MicrosoftLoginError.XboxUnavailableInRegion, true) => "Xbox Live недоступен в вашей стране.",
+        (MicrosoftLoginError.XboxUnavailableInRegion, false) => "Xbox Live isn't available in your country.",
+        (_, true) => $"Не удалось войти через Microsoft: {e.Detail}",
+        (_, false) => $"Microsoft sign-in failed: {e.Detail}",
+    };
 
     private static bool HasCompleteInstall(string gameDir)
     {
