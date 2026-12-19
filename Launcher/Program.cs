@@ -10,6 +10,13 @@ internal static class Program
     [STAThread]
     public static int Main(string[] args)
     {
+        if (args.Length > 0 && args[0] == "--self-update-test")
+        {
+            GameLog.DisableFileOutput = true;
+            SelfUpdater.CleanupOldBinary();
+            return SelfUpdateTest.Run(args).GetAwaiter().GetResult();
+        }
+        SelfUpdater.CleanupOldBinary();
         if (args.Length > 0 && args[0] == "--verify-install")
             return InstallSmokeTest.Run(args).GetAwaiter().GetResult();
         if (!SingleInstance.TryAcquire())

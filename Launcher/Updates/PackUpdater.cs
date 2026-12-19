@@ -29,7 +29,7 @@ public static class PackUpdater
 
     private static void KeepAlive() => CurrentAttempt.Value?.CancelAfter(HttpAttemptTimeout);
 
-    private static readonly HttpClient SharedHttpClient = CreateHttpClient();
+    internal static readonly HttpClient SharedHttpClient = CreateHttpClient();
 
     public static Task ApplyAsync(
         string channel,
@@ -630,7 +630,7 @@ public static class PackUpdater
         }
     }
 
-    private static Uri ResolveFileUri(
+    internal static Uri ResolveFileUri(
         Uri channelUri,
         string rawFileUrl,
         bool isLocalChannel,
@@ -671,7 +671,7 @@ public static class PackUpdater
         return combined;
     }
 
-    private static async Task<(byte[] Bytes, Uri EffectiveBaseUri)> FetchManifestAsync(
+    internal static async Task<(byte[] Bytes, Uri EffectiveBaseUri)> FetchManifestAsync(
         HttpClient httpClient,
         Uri uri,
         bool allowFileUri,
@@ -743,7 +743,7 @@ public static class PackUpdater
         }, token).ConfigureAwait(false);
     }
 
-    private static async Task DownloadAndVerifyObjectAsync(
+    internal static async Task DownloadAndVerifyObjectAsync(
         HttpClient httpClient,
         Uri uri,
         string stagedPath,
