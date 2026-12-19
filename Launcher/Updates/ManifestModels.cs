@@ -115,6 +115,40 @@ internal sealed class PackManifest
 
     [JsonPropertyName("files")]
     public List<ManifestFile> Files { get; set; } = new();
+
+    /// <summary>
+    /// Optional launcher self-update info. Covered by the manifest signature, so a launcher only
+    /// replaces itself with a binary whose SHA-256 was signed with the pack key.
+    /// </summary>
+    [JsonPropertyName("launcher")]
+    public LauncherRelease? Launcher { get; set; }
+}
+
+internal sealed class LauncherRelease
+{
+    /// <summary>Launcher version as MAJOR.MINOR.PATCH, compared with the running assembly's version.</summary>
+    [JsonPropertyName("version")]
+    public string Version { get; set; } = string.Empty;
+
+    [JsonPropertyName("builds")]
+    public List<LauncherBuild> Builds { get; set; } = new();
+}
+
+internal sealed class LauncherBuild
+{
+    /// <summary>.NET runtime identifier: win-x64, linux-x64 or osx-x64.</summary>
+    [JsonPropertyName("rid")]
+    public string Rid { get; set; } = string.Empty;
+
+    /// <summary>Raw single-file launcher binary, relative to the manifest (e.g. "launcher-win-x64.exe").</summary>
+    [JsonPropertyName("url")]
+    public string Url { get; set; } = string.Empty;
+
+    [JsonPropertyName("sha256")]
+    public string Sha256 { get; set; } = string.Empty;
+
+    [JsonPropertyName("size")]
+    public long Size { get; set; }
 }
 
 internal sealed class ManifestBundle
