@@ -23,6 +23,14 @@ internal static class Strings
     public static string GameCrashedDetail(int code, bool ru) => ru
         ? $"Код выхода {code}. Скопируйте лог и отправьте его администраторам."
         : $"Exit code {code}. Copy the log and send it to the admins.";
+    public static string AppleSiliconFailed(bool ru) => ru ? "Режим Apple Silicon не сработал" : "Apple Silicon mode didn't work";
+    public static string AppleSiliconFailedDetail(bool ru) => ru
+        ? "Лаунчер переключился на режим Intel (Rosetta). Нажмите «Играть» ещё раз."
+        : "The launcher switched to Intel mode (Rosetta). Press Play again.";
+    public static string AppleSiliconLabel(bool ru) => ru ? "Режим Apple Silicon" : "Apple Silicon mode";
+    public static string AppleSiliconHint(bool ru) => ru
+        ? "Быстрее. Выключите, если игра не запускается: тогда она пойдёт через Rosetta."
+        : "Faster. Turn it off if the game won't start; it will run through Rosetta instead.";
     public static string UpdateReady(string version, bool ru) => ru ? $"Доступна новая версия лаунчера {version}" : $"Launcher {version} is ready to install";
     public static string Restart(bool ru) => ru ? "Перезапустить" : "Restart";
     public static string UpdateFailedTitle(bool ru) => ru ? "Не удалось обновить лаунчер" : "Could not update the launcher";

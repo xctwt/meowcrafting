@@ -13,19 +13,26 @@ internal static class Java8Runtime
     private const string MarkerFileName = ".meowcrafting-java8.json";
     private const string AdoptiumEndpointFormat =
         "https://api.adoptium.net/v3/assets/latest/8/hotspot?os={0}&architecture=x64&image_type=jre&vendor=eclipse";
+    // Temurin has no Java 8 for Apple Silicon; Azul Zulu does (Prism uses it too).
+    private const string AzulArm64Endpoint =
+        "https://api.azul.com/metadata/v1/zulu/packages/?java_version=8&os=macos&arch=aarch64&archive_type=tar.gz" +
+        "&java_package_type=jre&javafx_bundled=false&latest=true&release_status=ga&availability_types=CA" +
+        "&include_fields=sha256_hash,size&page_size=1";
 
     internal sealed record PlatformInfo(
         string Key,
         string AdoptiumOs,
         string ExpectedExtension,
         string LauncherOsName,
-        bool RequiresRosetta);
+        bool RequiresRosetta,
+        bool NativeArm64 = false);
 
     private sealed record RuntimeMarker(string Platform, string Version, string Executable);
 
     private sealed record AdoptiumPackage(string Url, long Size, string Sha256, string Version);
 
-    internal static PlatformInfo DetectPlatform()
+    /// <param name="preferNativeArm64">On Apple Silicon, run arm64 Java with arm64 LWJGL natives instead of x64 under Rosetta.</param>
+    internal static PlatformInfo DetectPlatform(bool preferNativeArm64 = false)
     {
         var arch = RuntimeInformation.OSArchitecture;
 
@@ -51,14 +58,17 @@ internal static class Java8Runtime
 
         if (OperatingSystem.IsMacOS())
         {
+            // Check the hardware, not the process: this launcher is x64 and runs under Rosetta.
+            if (IsAppleSilicon())
+            {
+                return preferNativeArm64
+                    ? new PlatformInfo("mac-arm64", "mac", ".tar.gz", LauncherOSRule.OSX, false, NativeArm64: true)
+                    : CreateMacPlatform(requiresRosetta: true);
+            }
+
             if (arch == Architecture.X64)
             {
                 return CreateMacPlatform(requiresRosetta: false);
-            }
-
-            if (arch == Architecture.Arm64)
-            {
-                return CreateMacPlatform(requiresRosetta: true);
             }
 
             throw new PlatformNotSupportedException($"macOS architecture '{arch}' is not supported for Minecraft 1.7.10.");
@@ -66,6 +76,26 @@ internal static class Java8Runtime
 
         throw new PlatformNotSupportedException("This operating system is not supported for Minecraft 1.7.10.");
     }
+
+    /// <summary>True on an Apple Silicon Mac, including when this process runs under Rosetta.</summary>
+    internal static bool IsAppleSilicon()
+    {
+        if (!OperatingSystem.IsMacOS()) return false;
+        if (RuntimeInformation.OSArchitecture == Architecture.Arm64) return true;
+        try
+        {
+            int value = 0;
+            nint size = sizeof(int);
+            return sysctlbyname("hw.optional.arm64", ref value, ref size, 0, 0) == 0 && value == 1;
+        }
+        catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException)
+        {
+            return false;
+        }
+    }
+
+    [DllImport("libc", EntryPoint = "sysctlbyname")]
+    private static extern int sysctlbyname(string name, ref int oldp, ref nint oldlenp, nint newp, nint newlen);
 
     private static PlatformInfo CreateMacPlatform(bool requiresRosetta) =>
         new("mac-x64", "mac", ".tar.gz", LauncherOSRule.OSX, requiresRosetta);
@@ -100,7 +130,8 @@ internal static class Java8Runtime
         }
 
         var runtimeBase = Path.Combine(root, "runtime");
-        var installDir = Path.Combine(runtimeBase, "java8");
+        // Separate folder for arm64 so switching back to Rosetta keeps the x64 Java.
+        var installDir = Path.Combine(runtimeBase, platform.NativeArm64 ? "java8-arm64" : "java8");
 
         var cachedExe = TryGetCachedExecutable(installDir, platform);
         if (cachedExe is not null)
@@ -110,7 +141,9 @@ internal static class Java8Runtime
         }
 
         report("Checking Java 8 runtime...", null);
-        var pkg = await FetchLatestAdoptiumPackageAsync(httpClient, platform, token).ConfigureAwait(false);
+        var pkg = platform.NativeArm64
+            ? await FetchLatestAzulArm64PackageAsync(httpClient, token).ConfigureAwait(false)
+            : await FetchLatestAdoptiumPackageAsync(httpClient, platform, token).ConfigureAwait(false);
 
         Directory.CreateDirectory(runtimeBase);
         var tempWorkDir = Path.Combine(runtimeBase, $"java8-tmp-{Guid.NewGuid():N}");
@@ -267,6 +300,41 @@ internal static class Java8Runtime
         }
 
         throw new InvalidDataException($"No Eclipse Temurin Java 8 JRE archive found for {platform.Key}.");
+    }
+
+    private static async Task<AdoptiumPackage> FetchLatestAzulArm64PackageAsync(HttpClient httpClient, CancellationToken token)
+    {
+        // Short timeout: a stuck metadata request should fall back to Rosetta quickly, not after 10 minutes.
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+        timeout.CancelAfter(TimeSpan.FromSeconds(30));
+        using var response = await httpClient.GetAsync(AzulArm64Endpoint, timeout.Token).ConfigureAwait(false);
+        response.EnsureSuccessStatusCode();
+        await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token).ConfigureAwait(false);
+        using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: timeout.Token).ConfigureAwait(false);
+
+        if (doc.RootElement.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in doc.RootElement.EnumerateArray())
+            {
+                var name = item.TryGetProperty("name", out var n) ? n.GetString() : null;
+                var link = item.TryGetProperty("download_url", out var l) ? l.GetString() : null;
+                var sha = item.TryGetProperty("sha256_hash", out var h) ? h.GetString() : null;
+                var size = item.TryGetProperty("size", out var z) && z.ValueKind == JsonValueKind.Number ? z.GetInt64() : 0L;
+                if (string.IsNullOrWhiteSpace(name) || string.IsNullOrWhiteSpace(link) || string.IsNullOrWhiteSpace(sha) ||
+                    !name.EndsWith(".tar.gz", StringComparison.OrdinalIgnoreCase) ||
+                    !name.Contains("aarch64", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+                if (!Uri.TryCreate(link, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps)
+                {
+                    throw new InvalidDataException("Azul returned a non-HTTPS Java 8 download URL.");
+                }
+                return new AdoptiumPackage(link, size, sha, name);
+            }
+        }
+
+        throw new InvalidDataException("No Azul Zulu Java 8 JRE found for Apple Silicon.");
     }
 
     private static async Task DownloadAndVerifyAsync(
@@ -596,6 +664,35 @@ internal static class Java8Runtime
         {
             // Best-effort cleanup only.
         }
+    }
+
+    /// <summary>Runs "java -version" so a Java that can't execute (quarantine, wrong arch, damaged) fails here, before launch.</summary>
+    internal static async Task ProbeAsync(string javaPath, CancellationToken token)
+    {
+        using var probe = Process.Start(new ProcessStartInfo
+        {
+            FileName = javaPath,
+            ArgumentList = { "-version" },
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true
+        }) ?? throw new InvalidOperationException("Java did not start.");
+        var stderr = probe.StandardError.ReadToEndAsync(token);
+        _ = probe.StandardOutput.ReadToEndAsync(token);
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+        timeout.CancelAfter(TimeSpan.FromSeconds(30));
+        try
+        {
+            await probe.WaitForExitAsync(timeout.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!token.IsCancellationRequested)
+        {
+            try { probe.Kill(entireProcessTree: true); } catch { }
+            throw new InvalidOperationException("Java did not respond to -version.");
+        }
+        if (probe.ExitCode != 0)
+            throw new InvalidOperationException($"Java exited with code {probe.ExitCode}: {(await stderr.ConfigureAwait(false)).Trim()}");
     }
 
     private static bool IsRosettaAvailable()

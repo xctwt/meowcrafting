@@ -44,6 +44,8 @@ internal sealed class LauncherSettings
     public string? Nickname { get; set; }
     public string? InstallDir { get; set; }
     public string? JvmArgs { get; set; }
+    /// <summary>Apple Silicon Macs: run arm64 Java + natives (null = default, on). Off = Rosetta.</summary>
+    public bool? AppleSiliconNative { get; set; }
 }
 
 public sealed partial class LauncherService
@@ -62,6 +64,21 @@ public sealed partial class LauncherService
     public int MemoryMb { get => _settings.MemoryMb; set => _settings.MemoryMb = value; }
     public string? Nickname { get => _settings.Nickname; set => _settings.Nickname = value; }
     public string? JvmArgs { get => _settings.JvmArgs; set => _settings.JvmArgs = value; }
+
+    /// <summary>True on an Apple Silicon Mac, where the Apple Silicon mode setting applies.</summary>
+    public static bool IsAppleSilicon { get; } = Java8Runtime.IsAppleSilicon()
+        || Environment.GetEnvironmentVariable("MEOWCRAFTING_SHOW_APPLE_SILICON") == "1";
+
+    public bool AppleSiliconNative
+    {
+        get => _settings.AppleSiliconNative ?? true;
+        set => _settings.AppleSiliconNative = value;
+    }
+
+    // MEOWCRAFTING_APPLE_SILICON=0/1 forces the mode for testing without touching settings.
+    private static string? AppleSiliconOverride =>
+        Environment.GetEnvironmentVariable("MEOWCRAFTING_APPLE_SILICON") switch { "0" => "0", "1" => "1", _ => null };
+    private bool UseAppleSiliconNative => AppleSiliconOverride is { } v ? v == "1" : AppleSiliconNative;
 
     /// <summary>Splits "-Xss2m -Dfoo=\"a b\"" into arguments, honouring double quotes.</summary>
     internal static List<string> SplitArgs(string? text)
@@ -102,12 +119,25 @@ public sealed partial class LauncherService
         return settings;
     }
 
+    private readonly object _saveLock = new();
+
+    // Called from the UI thread and from the game-exit callback (thread pool), so serialize writes.
     public void SaveSettings()
     {
-        Directory.CreateDirectory(SettingsDir);
-        var temp = SettingsFile + ".tmp";
-        File.WriteAllText(temp, JsonSerializer.Serialize(_settings, ChannelConfig.Json));
-        File.Move(temp, SettingsFile, overwrite: true);
+        lock (_saveLock)
+        {
+            Directory.CreateDirectory(SettingsDir);
+            var temp = $"{SettingsFile}.{Guid.NewGuid():N}.tmp";
+            try
+            {
+                File.WriteAllText(temp, JsonSerializer.Serialize(_settings, ChannelConfig.Json));
+                File.Move(temp, SettingsFile, overwrite: true);
+            }
+            finally
+            {
+                try { File.Delete(temp); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+            }
+        }
     }
 
     private string EnsureInstallDir()
@@ -241,7 +271,24 @@ public sealed partial class LauncherService
         // Java, Minecraft, Forge, then launch: 50% → 100%.
         int memory = MemoryMb > 0 ? MemoryMb : AutoMemoryMb();
         await GameRunner.RunAsync(root, gameDir, memory, _channel.Server, session, new Scaled(progress, 0.5, 1.0), token,
-            SplitArgs(JvmArgs), onGameExit);
+            SplitArgs(JvmArgs), exit =>
+            {
+                if (exit.AppleSiliconFailed && AppleSiliconOverride is not null)
+                {
+                    // Forced by the environment: leave settings alone and report it as a normal crash.
+                    GameLog.Info("Apple Silicon mode failed (forced by MEOWCRAFTING_APPLE_SILICON, settings unchanged).");
+                    exit = exit with { AppleSiliconFailed = false };
+                }
+                else if (exit.AppleSiliconFailed)
+                {
+                    // Next Play uses Rosetta; the player can turn Apple Silicon mode back on in Settings.
+                    AppleSiliconNative = false;
+                    try { SaveSettings(); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+                    GameLog.Info("Switched to Rosetta mode for the next launch.");
+                }
+                onGameExit?.Invoke(exit);
+            },
+            preferNativeArm64: UseAppleSiliconNative);
     }
 
     public static string LauncherVersion => SelfUpdater.FormatVersion(SelfUpdater.GetCurrentVersion());

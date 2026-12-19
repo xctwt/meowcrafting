@@ -19,6 +19,7 @@ internal sealed class SettingsDialog : Grid
     private readonly Action<bool> _onLanguageChanged;
     private readonly Action<int> _onMemoryChanged;
     private readonly Action<string> _onJvmArgsChanged;
+    private readonly Action<bool> _onAppleSiliconChanged;
     private readonly Action _onClosed;
     private readonly int _recommendedMb = LauncherService.AutoMemoryMb();
 
@@ -31,6 +32,9 @@ internal sealed class SettingsDialog : Grid
     private readonly TextBlock _memoryHint = new() { FontSize = 12, Opacity = 0.7 };
     private readonly TextBlock _jvmLabel = new();
     private readonly TextBox _jvmArgs = new() { Watermark = "-XX:+UseG1GC" };
+    private readonly TextBlock _appleSiliconLabel = new();
+    private readonly ToggleSwitch _appleSilicon = new() { OnContent = "", OffContent = "", HorizontalAlignment = HorizontalAlignment.Right };
+    private readonly TextBlock _appleSiliconHint = new() { FontSize = 12, Opacity = 0.7, TextWrapping = TextWrapping.Wrap };
     private readonly Button _openFolder = new();
     private readonly Button _done = new() { MinWidth = 120, HorizontalAlignment = HorizontalAlignment.Right, HorizontalContentAlignment = HorizontalAlignment.Center };
 
@@ -41,12 +45,14 @@ internal sealed class SettingsDialog : Grid
         Action<bool> onLanguageChanged,
         Action<int> onMemoryChanged,
         Action<string> onJvmArgsChanged,
+        Action<bool> onAppleSiliconChanged,
         Action onOpenFolder,
         Action onClosed)
     {
         _onLanguageChanged = onLanguageChanged;
         _onMemoryChanged = onMemoryChanged;
         _onJvmArgsChanged = onJvmArgsChanged;
+        _onAppleSiliconChanged = onAppleSiliconChanged;
         _onClosed = onClosed;
         IsVisible = false;
 
@@ -112,6 +118,15 @@ internal sealed class SettingsDialog : Grid
         jvm.Children.Add(_jvmArgs);
         body.Children.Add(jvm);
 
+        // Only Apple Silicon Macs get the choice between native arm64 and Rosetta.
+        if (LauncherService.IsAppleSilicon)
+        {
+            var appleSilicon = new StackPanel { Spacing = 2 };
+            appleSilicon.Children.Add(Row(_appleSiliconLabel, _appleSilicon));
+            appleSilicon.Children.Add(_appleSiliconHint);
+            body.Children.Add(appleSilicon);
+        }
+
         _openFolder.Click += (_, _) => onOpenFolder();
         cardGrid.Children.Add(body);
 
@@ -146,8 +161,9 @@ internal sealed class SettingsDialog : Grid
         return grid;
     }
 
-    public void Open(bool russian, int memoryMb, string jvmArgs)
+    public void Open(bool russian, int memoryMb, string jvmArgs, bool appleSiliconNative)
     {
+        _appleSilicon.IsChecked = appleSiliconNative;
         _memory.Value = Math.Clamp(memoryMb > 0 ? memoryMb : _recommendedMb, _memory.Minimum, _memory.Maximum);
         _jvmArgs.Text = jvmArgs;
         ApplyLocalization(russian);
@@ -165,6 +181,8 @@ internal sealed class SettingsDialog : Grid
         _languageLabel.Text = Strings.LanguageLabel(russian);
         _memoryLabel.Text = Strings.MemoryLabel(russian);
         _jvmLabel.Text = Strings.JvmArgsLabel(russian);
+        _appleSiliconLabel.Text = Strings.AppleSiliconLabel(russian);
+        _appleSiliconHint.Text = Strings.AppleSiliconHint(russian);
         _openFolder.Content = Strings.OpenFolder(russian);
         _done.Content = Strings.Done(russian);
         UpdateMemoryText();
@@ -176,6 +194,7 @@ internal sealed class SettingsDialog : Grid
         // Leaving it on the recommended amount keeps it automatic.
         _onMemoryChanged(mb == _recommendedMb ? 0 : mb);
         _onJvmArgsChanged((_jvmArgs.Text ?? string.Empty).Trim());
+        if (LauncherService.IsAppleSilicon) _onAppleSiliconChanged(_appleSilicon.IsChecked == true);
         IsVisible = false;
         _onClosed();
         return true;
