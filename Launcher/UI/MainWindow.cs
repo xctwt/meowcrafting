@@ -49,6 +49,11 @@ public sealed class MainWindow : Window
     private readonly TextBlock _statusText;
     private readonly ProgressBar _progressBar;
     private readonly Border _errorBar;
+    private readonly TextBlock _versionText;
+    private readonly Border _updateBar;
+    private readonly TextBlock _updateText;
+    private readonly Button _restartButton;
+    private string? _updateVersion;
     private readonly TextBlock _errorTitle;
     private readonly SelectableTextBlock _errorMessage;
 
@@ -117,8 +122,8 @@ public sealed class MainWindow : Window
 
         var layout = new Grid
         {
-            RowDefinitions = new RowDefinitions("Auto,*,Auto,Auto"),
-            Margin = new Thickness(32, top, 32, 24),
+            RowDefinitions = new RowDefinitions("Auto,*,Auto,Auto,Auto"),
+            Margin = new Thickness(32, top, 32, 12),
         };
 
         // Header: name on the left, Rules and Settings on the right.
@@ -229,6 +234,30 @@ public sealed class MainWindow : Window
         _errorBar.Child = errorGrid;
         Grid.SetRow(_errorBar, 2);
         layout.Children.Add(_errorBar);
+
+        // Launcher update: downloaded in the background, installed only when the player clicks Restart.
+        _updateText = new TextBlock { VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
+        _restartButton = new Button { Padding = new Thickness(14, 4), MinHeight = 0, VerticalAlignment = VerticalAlignment.Center };
+        _restartButton.Classes.Add("accent");
+        _restartButton.Click += (_, _) => RestartIntoUpdate();
+        var updateRow = new Grid { ColumnDefinitions = new ColumnDefinitions("*,12,Auto") };
+        updateRow.Children.Add(_updateText);
+        Grid.SetColumn(_restartButton, 2);
+        updateRow.Children.Add(_restartButton);
+        _updateBar = new Border
+        {
+            IsVisible = false,
+            MaxWidth = 460,
+            HorizontalAlignment = HorizontalAlignment.Left,
+            VerticalAlignment = VerticalAlignment.Top,
+            Margin = new Thickness(0, 16, 0, 0),
+            Padding = new Thickness(14, 8, 8, 8),
+            CornerRadius = new CornerRadius(4),
+            Background = new SolidColorBrush(Color.FromArgb(40, 255, 255, 255)),
+            Child = updateRow,
+        };
+        Grid.SetRow(_updateBar, 1);
+        layout.Children.Add(_updateBar);
 
         // Account, name and Play.
         var bottom = new StackPanel { Spacing = 10 };
@@ -342,6 +371,11 @@ public sealed class MainWindow : Window
 
         Grid.SetRow(bottom, 3);
         layout.Children.Add(bottom);
+
+        // Launcher and modpack versions, small, bottom-left.
+        _versionText = new TextBlock { FontSize = 11, Opacity = 0.45, Margin = new Thickness(0, 12, 0, 0) };
+        Grid.SetRow(_versionText, 4);
+        layout.Children.Add(_versionText);
         root.Children.Add(layout);
 
         _settings = new SettingsDialog(
@@ -371,6 +405,45 @@ public sealed class MainWindow : Window
         gameWatch.Start();
         Closed += (_, _) => gameWatch.Stop();
         RefreshGameRunning();
+        Opened += async (_, _) => await CheckLauncherUpdateAsync();
+    }
+
+    private async Task CheckLauncherUpdateAsync()
+    {
+        var result = await Task.Run(() => SelfUpdater.DownloadAsync(CancellationToken.None));
+        if (result.Status != SelfUpdateStatus.Ready || result.Version is null) return;
+        _updateVersion = result.Version;
+        RenderUpdateBar();
+        _updateBar.IsVisible = true;
+    }
+
+    private void RefreshVersionText() =>
+        _versionText.Text = Strings.VersionLine(LauncherService.LauncherVersion, _service.InstalledPackVersion(), _russian);
+
+    private void RenderUpdateBar()
+    {
+        if (_updateVersion is null) return;
+        _updateText.Text = Strings.UpdateReady(_updateVersion, _russian);
+        _restartButton.Content = Strings.Restart(_russian);
+    }
+
+    private void RestartIntoUpdate()
+    {
+        if (_isLaunching) return;
+        // Let the new launcher take the one-window lock, then swap and start it.
+        SingleInstance.Release();
+        if (SelfUpdater.ApplyStagedAndRestart())
+        {
+            _launchCts?.Cancel();
+            if (Avalonia.Application.Current?.ApplicationLifetime is Avalonia.Controls.ApplicationLifetimes.IClassicDesktopStyleApplicationLifetime desktop)
+                desktop.Shutdown();
+            else
+                Close();
+            return;
+        }
+        SingleInstance.TryAcquire();
+        _updateBar.IsVisible = false;
+        ShowError(Strings.UpdateFailedTitle, Strings.UpdateFailedDetail);
     }
 
     private void RefreshGameRunning()
@@ -510,6 +583,8 @@ public sealed class MainWindow : Window
         Title = Strings.WindowTitle(_russian);
         _rulesLink.Content = Strings.Rules(_russian);
         _logsLink.Content = Strings.Logs(_russian);
+        RefreshVersionText();
+        RenderUpdateBar();
         if (_logs.IsVisible) _logs.ApplyLocalization(_russian);
         ToolTip.SetTip(_settingsButton, Strings.SettingsButtonTooltip(_russian));
         _accountSwitch.SetLabels(Strings.OfflineTab(_russian), Strings.MicrosoftTab(_russian));
@@ -595,6 +670,7 @@ public sealed class MainWindow : Window
             _shownCode = null;
             UpdateAccountUi();
             _isLaunching = false;
+            RefreshVersionText();
             _launchCts = null;
             cts.Dispose();
             SetIdle(true);
@@ -628,6 +704,7 @@ public sealed class MainWindow : Window
         _cancelButton.IsVisible = !idle;
         _cancelButton.IsEnabled = !idle;
         _accountSwitch.IsEnabled = idle;
+        _restartButton.IsEnabled = idle;
         _signOutLink.IsVisible = idle && _signedInCheck.IsVisible;
         if (!idle && _useMicrosoft && !_signedInCheck.IsVisible) _microsoftNoteText.Text = Strings.WaitingForSignIn(_russian);
         _nicknameInput.IsEnabled = idle;

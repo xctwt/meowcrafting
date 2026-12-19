@@ -244,6 +244,21 @@ public sealed partial class LauncherService
             SplitArgs(JvmArgs), onGameExit);
     }
 
+    public static string LauncherVersion => SelfUpdater.FormatVersion(SelfUpdater.GetCurrentVersion());
+
+    /// <summary>Version of the modpack currently installed, or null if it isn't installed yet.</summary>
+    public string? InstalledPackVersion()
+    {
+        try
+        {
+            var path = Path.Combine(GameDirOf(EnsureInstallDir()), ".meowcrafting", "state.json");
+            if (!File.Exists(path)) return null;
+            var state = Meowcrafting.Updates.UpdaterState.Load(path);
+            return state.LastSequence > 0 && !string.IsNullOrWhiteSpace(state.LastVersion) ? state.LastVersion : null;
+        }
+        catch (Exception) { return null; }
+    }
+
     /// <summary>True while a Minecraft started from this install is running (any launcher instance).</summary>
     public bool IsGameRunning()
     {

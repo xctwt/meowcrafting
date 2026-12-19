@@ -23,6 +23,13 @@ internal static class Strings
     public static string GameCrashedDetail(int code, bool ru) => ru
         ? $"Код выхода {code}. Скопируйте лог и отправьте его администраторам."
         : $"Exit code {code}. Copy the log and send it to the admins.";
+    public static string UpdateReady(string version, bool ru) => ru ? $"Доступна новая версия лаунчера {version}" : $"Launcher {version} is ready to install";
+    public static string Restart(bool ru) => ru ? "Перезапустить" : "Restart";
+    public static string UpdateFailedTitle(bool ru) => ru ? "Не удалось обновить лаунчер" : "Could not update the launcher";
+    public static string UpdateFailedDetail(bool ru) => ru ? "Продолжаем работать на текущей версии. Подробности в логах." : "Still running the current version. See Logs for details.";
+    public static string VersionLine(string launcher, string? pack, bool ru) => ru
+        ? $"Лаунчер {launcher} · Сборка {pack ?? "не установлена"}"
+        : $"Launcher {launcher} · Modpack {pack ?? "not installed"}";
     public static string SignOut(bool ru) => ru ? "Выйти" : "Sign out";
     public static string OpenSignInPage(bool ru) => ru ? "Открыть страницу входа" : "Open sign-in page";
     public static string CodeCopied(bool ru) => ru ? "Код скопирован" : "Code copied";
