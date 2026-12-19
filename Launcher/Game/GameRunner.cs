@@ -46,7 +46,8 @@ public static class GameRunner
         MSession session,
         IProgress<LaunchProgress> progress,
         CancellationToken token,
-        IReadOnlyList<string>? extraJvmArgs = null)
+        IReadOnlyList<string>? extraJvmArgs = null,
+        Action<GameExit>? onExit = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(root);
         ArgumentException.ThrowIfNullOrWhiteSpace(gameDir);
@@ -162,6 +163,30 @@ public static class GameRunner
         var process = launcher.BuildProcess(version, launchOption);
         process.StartInfo.WorkingDirectory = fullGameDir;
         process.StartInfo.UseShellExecute = false;
+        // Capture the game's console for the Logs view and crash reports.
+        process.StartInfo.RedirectStandardOutput = true;
+        process.StartInfo.RedirectStandardError = true;
+        process.StartInfo.StandardOutputEncoding = System.Text.Encoding.UTF8;
+        process.StartInfo.StandardErrorEncoding = System.Text.Encoding.UTF8;
+        process.StartInfo.CreateNoWindow = true;
+        process.EnableRaisingEvents = true;
+        process.OutputDataReceived += (_, e) => GameLog.Game(e.Data);
+        process.ErrorDataReceived += (_, e) => GameLog.Game(e.Data);
+        var startedAt = DateTime.Now;
+        process.Exited += (_, _) =>
+        {
+            int code;
+            try { process.WaitForExit(); code = process.ExitCode; } catch (InvalidOperationException) { code = 0; }
+            var crash = FindCrashReport(fullGameDir, startedAt);
+            GameLog.Info($"Minecraft exited with code {code}.");
+            if (crash is not null)
+            {
+                GameLog.Info($"Crash report: {crash}");
+                try { GameLog.Add(File.ReadAllText(crash)); } catch (IOException) { }
+            }
+            process.Dispose();
+            onExit?.Invoke(new GameExit(code, crash));
+        };
 
         token.ThrowIfCancellationRequested();
 
@@ -184,8 +209,27 @@ public static class GameRunner
             throw new InvalidOperationException("Failed to start the Minecraft process.");
         }
 
-        process.Dispose();
+        process.BeginOutputReadLine();
+        process.BeginErrorReadLine();
+        GameLog.Info($"Minecraft started (Java {javaPath}, {maxRamMb} MB).");
         Report(progress, "Minecraft started.", 1.0);
+    }
+
+    private static string? FindCrashReport(string gameDir, DateTime since)
+    {
+        try
+        {
+            var dir = new DirectoryInfo(Path.Combine(gameDir, "crash-reports"));
+            if (!dir.Exists) return null;
+            return dir.GetFiles("crash-*.txt")
+                .Where(f => f.LastWriteTime >= since.AddSeconds(-5))
+                .OrderByDescending(f => f.LastWriteTime)
+                .FirstOrDefault()?.FullName;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
     }
 
     // CmlLib's ForgeInstaller.Install() always opens Forge's adfoc.us page in the

@@ -135,7 +135,11 @@ public sealed partial class LauncherService
     public void OpenFolder()
     {
         var root = EnsureInstallDir();
-        var target = Directory.Exists(GameDirOf(root)) ? GameDirOf(root) : root;
+        OpenFolderPath(Directory.Exists(GameDirOf(root)) ? GameDirOf(root) : root);
+    }
+
+    public static void OpenFolderPath(string target)
+    {
         if (OperatingSystem.IsWindows())
             Process.Start(new ProcessStartInfo("explorer.exe", $"\"{target}\"") { UseShellExecute = false })?.Dispose();
         else
@@ -156,8 +160,9 @@ public sealed partial class LauncherService
         };
     }
 
-    public async Task PlayAsync(IProgress<LaunchProgress> progress, CancellationToken token)
+    public async Task PlayAsync(IProgress<LaunchProgress> progress, CancellationToken token, Action<GameExit>? onGameExit = null)
     {
+        GameLog.Info($"Play pressed ({(UseMicrosoft ? "Microsoft" : "nickname")}, {Environment.OSVersion}, {System.Runtime.InteropServices.RuntimeInformation.OSArchitecture}).");
         var nickname = (Nickname ?? "").Trim();
         if (!UseMicrosoft && !NicknamePattern().IsMatch(nickname))
             throw new InvalidOperationException(Russian
@@ -219,6 +224,7 @@ public sealed partial class LauncherService
         {
             // Update failed (offline, slow, GitHub hiccup) but a verified install exists:
             // play the installed version instead of locking the player out.
+            GameLog.Info($"Modpack update failed, playing the installed version: {e.Message}");
             progress.Report(new LaunchProgress(Russian
                 ? $"Обновление не удалось ({e.Message}). Запускаем установленную версию..."
                 : $"Update failed ({e.Message}). Starting the installed version...", null));
@@ -228,7 +234,7 @@ public sealed partial class LauncherService
         // Java, Minecraft, Forge, then launch: 50% → 100%.
         int memory = MemoryMb > 0 ? MemoryMb : AutoMemoryMb();
         await GameRunner.RunAsync(root, gameDir, memory, _channel.Server, session, new Scaled(progress, 0.5, 1.0), token,
-            SplitArgs(JvmArgs));
+            SplitArgs(JvmArgs), onGameExit);
     }
 
     /// <summary>Name of the signed-in Microsoft account, or null.</summary>

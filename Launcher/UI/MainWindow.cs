@@ -27,6 +27,11 @@ public sealed class MainWindow : Window
     private readonly SettingsDialog _settings;
 
     private readonly HyperlinkButton _rulesLink;
+    private readonly HyperlinkButton _logsLink;
+    private readonly LogsDialog _logs;
+    private readonly StackPanel _errorActions;
+    private readonly Button _errorCopy;
+    private readonly Button _errorView;
     private readonly Button _settingsButton;
     private readonly AccountSwitch _accountSwitch;
     private readonly TextBox _nicknameInput;
@@ -116,7 +121,7 @@ public sealed class MainWindow : Window
         };
 
         // Header: name on the left, Rules and Settings on the right.
-        var header = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto,Auto") };
+        var header = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto,Auto,Auto") };
         header.Children.Add(new TextBlock
         {
             Text = "Meowcrafting",
@@ -132,7 +137,12 @@ public sealed class MainWindow : Window
         };
         // Windows links use the accent colour, which can be grey; keep them readable there.
         if (look == Look.Windows) _rulesLink.Foreground = new SolidColorBrush(Color.FromArgb(200, 255, 255, 255));
-        Grid.SetColumn(_rulesLink, 1);
+        _logsLink = new HyperlinkButton { VerticalAlignment = VerticalAlignment.Center };
+        if (look == Look.Windows) _logsLink.Foreground = new SolidColorBrush(Color.FromArgb(200, 255, 255, 255));
+        _logsLink.Click += (_, _) => OpenLogs();
+        Grid.SetColumn(_logsLink, 1);
+        header.Children.Add(_logsLink);
+        Grid.SetColumn(_rulesLink, 2);
         header.Children.Add(_rulesLink);
         _settingsButton = new Button
         {
@@ -146,7 +156,7 @@ public sealed class MainWindow : Window
         };
         _settingsButton.Classes.Add("subtle");
         _settingsButton.Click += (_, _) => OpenSettings();
-        Grid.SetColumn(_settingsButton, 2);
+        Grid.SetColumn(_settingsButton, 3);
         header.Children.Add(_settingsButton);
         layout.Children.Add(header);
 
@@ -187,6 +197,17 @@ public sealed class MainWindow : Window
         _errorMessage = new SelectableTextBlock { TextWrapping = TextWrapping.Wrap };
         errorText.Children.Add(_errorTitle);
         errorText.Children.Add(_errorMessage);
+        _errorCopy = new Button { Padding = new Thickness(12, 4), MinHeight = 0 };
+        _errorCopy.Click += async (_, _) =>
+        {
+            if (await LogsDialog.CopyLogAsync(this)) _errorCopy.Content = Strings.LogCopied(_russian);
+        };
+        _errorView = new Button { Padding = new Thickness(12, 4), MinHeight = 0 };
+        _errorView.Click += (_, _) => OpenLogs();
+        _errorActions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Margin = new Thickness(0, 8, 0, 0) };
+        _errorActions.Children.Add(_errorCopy);
+        _errorActions.Children.Add(_errorView);
+        errorText.Children.Add(_errorActions);
         Grid.SetColumn(errorText, 1);
         errorGrid.Children.Add(errorText);
         var errorClose = new Button
@@ -315,6 +336,8 @@ public sealed class MainWindow : Window
             onOpenFolder: () => Try(_service.OpenFolder, Strings.ErrorPrefixFolder),
             onClosed: () => _settingsButton.Focus());
         root.Children.Add(_settings);
+        _logs = new LogsDialog(onClosed: () => _logsLink.Focus());
+        root.Children.Add(_logs);
 
         Content = root;
         KeyDown += OnKeyDown;
@@ -363,7 +386,8 @@ public sealed class MainWindow : Window
     private void OnKeyDown(object? sender, KeyEventArgs e)
     {
         if (e.Key != Key.Escape) return;
-        if (_settings.IsVisible) _settings.TryApplyAndClose();
+        if (_logs.IsVisible) _logs.Close();
+        else if (_settings.IsVisible) _settings.TryApplyAndClose();
         else ClearError();
         e.Handled = true;
     }
@@ -442,6 +466,8 @@ public sealed class MainWindow : Window
     {
         Title = Strings.WindowTitle(_russian);
         _rulesLink.Content = Strings.Rules(_russian);
+        _logsLink.Content = Strings.Logs(_russian);
+        if (_logs.IsVisible) _logs.ApplyLocalization(_russian);
         ToolTip.SetTip(_settingsButton, Strings.SettingsButtonTooltip(_russian));
         _accountSwitch.SetLabels(Strings.OfflineTab(_russian), Strings.MicrosoftTab(_russian));
         _nicknameInput.Watermark = Strings.NicknamePlaceholder(_russian);
@@ -497,7 +523,8 @@ public sealed class MainWindow : Window
 
         try
         {
-            await _service.PlayAsync(progress, cts.Token);
+            await _service.PlayAsync(progress, cts.Token, exit =>
+                Avalonia.Threading.Dispatcher.UIThread.Post(() => OnGameExited(exit)));
             _progressBar.IsVisible = false;
         }
         catch (OperationCanceledException)
@@ -509,6 +536,7 @@ public sealed class MainWindow : Window
         {
             _statusPanel.IsVisible = false;
             _statusFor = null;
+            GameLog.Info($"Launch failed: {ex}");
             ShowError(Strings.ErrorPrefixLaunch, ex.Message);
         }
         finally
@@ -564,8 +592,29 @@ public sealed class MainWindow : Window
         _errorBar.IsVisible = true;
     }
 
+    private void OpenLogs()
+    {
+        _logs.Open(_russian);
+    }
+
+    private void OnGameExited(GameExit exit)
+    {
+        if (!exit.Crashed)
+        {
+            if (!_isLaunching) { _statusPanel.IsVisible = false; _statusFor = null; }
+            return;
+        }
+        _statusPanel.IsVisible = false;
+        _statusFor = null;
+        int code = exit.ExitCode;
+        ShowError(Strings.GameCrashed, ru => Strings.GameCrashedDetail(code, ru));
+    }
+
     private void RenderError()
     {
+        _errorActions.IsVisible = !GameLog.IsEmpty;
+        _errorCopy.Content = Strings.CopyLogButton(_russian);
+        _errorView.Content = Strings.ViewLog(_russian);
         _errorTitle.Text = _errorTitleFor?.Invoke(_russian) ?? "";
         var detail = _errorDetailFor?.Invoke(_russian) ?? "";
         _errorMessage.Text = string.IsNullOrWhiteSpace(detail) ? Strings.ErrorUnknown(_russian) : detail;

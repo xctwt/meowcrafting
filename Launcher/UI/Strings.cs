@@ -11,6 +11,18 @@ internal static class Strings
     public static string MicrosoftHint(bool ru) => ru ? "Вход откроется в браузере после нажатия «Играть»" : "Sign-in opens in your browser when you press Play";
     public static string SignedInAs(string name, bool ru) => ru ? $"Вы вошли как {name}" : $"Signed in as {name}";
     public static string WaitingForSignIn(bool ru) => ru ? "Ожидание входа..." : "Waiting for sign-in...";
+    public static string Logs(bool ru) => ru ? "Логи" : "Logs";
+    public static string LogsTitle(bool ru) => ru ? "Логи" : "Logs";
+    public static string LogsEmpty(bool ru) => ru ? "Пока пусто. Логи появятся после нажатия «Играть»." : "Nothing yet. Logs appear after you press Play.";
+    public static string CopyLog(bool ru) => ru ? "Копировать" : "Copy";
+    public static string CopyLogButton(bool ru) => ru ? "Копировать лог" : "Copy log";
+    public static string ViewLog(bool ru) => ru ? "Открыть логи" : "View log";
+    public static string LogCopied(bool ru) => ru ? "Скопировано" : "Copied";
+    public static string Close(bool ru) => ru ? "Закрыть" : "Close";
+    public static string GameCrashed(bool ru) => ru ? "Игра вылетела" : "The game crashed";
+    public static string GameCrashedDetail(int code, bool ru) => ru
+        ? $"Код выхода {code}. Скопируйте лог и отправьте его администраторам."
+        : $"Exit code {code}. Copy the log and send it to the admins.";
     public static string SignOut(bool ru) => ru ? "Выйти" : "Sign out";
     public static string OpenSignInPage(bool ru) => ru ? "Открыть страницу входа" : "Open sign-in page";
     public static string CodeCopied(bool ru) => ru ? "Код скопирован" : "Code copied";
