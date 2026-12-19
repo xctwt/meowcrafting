@@ -13,6 +13,9 @@ public static class GameLog
     private static readonly LinkedList<string> Lines = new();
     private static StreamWriter? _file;
 
+    /// <summary>When true, lines are kept in memory and raised via <see cref="LineAdded"/> without writing launcher.log.</summary>
+    internal static bool DisableFileOutput { get; set; }
+
     /// <summary>Raised on any thread when a line is added.</summary>
     public static event Action<string>? LineAdded;
 
@@ -32,21 +35,24 @@ public static class GameLog
         {
             Lines.AddLast(line);
             while (Lines.Count > MaxLines) Lines.RemoveFirst();
-            try
+            if (!DisableFileOutput)
             {
-                if (_file is null)
+                try
                 {
-                    Directory.CreateDirectory(Path.GetDirectoryName(FilePath)!);
-                    _file = new StreamWriter(new FileStream(FilePath, FileMode.Create, FileAccess.Write, FileShare.ReadWrite), Encoding.UTF8)
+                    if (_file is null)
                     {
-                        AutoFlush = true,
-                    };
+                        Directory.CreateDirectory(Path.GetDirectoryName(FilePath)!);
+                        _file = new StreamWriter(new FileStream(FilePath, FileMode.Create, FileAccess.Write, FileShare.ReadWrite), Encoding.UTF8)
+                        {
+                            AutoFlush = true,
+                        };
+                    }
+                    _file.WriteLine(line);
                 }
-                _file.WriteLine(line);
-            }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-            {
-                // The in-memory log still works.
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+                {
+                    // The in-memory log still works.
+                }
             }
         }
         LineAdded?.Invoke(line);
