@@ -35,6 +35,9 @@ internal sealed class SettingsDialog : Grid
     private readonly TextBlock _appleSiliconLabel = new();
     private readonly ToggleSwitch _appleSilicon = new() { OnContent = "", OffContent = "", HorizontalAlignment = HorizontalAlignment.Right };
     private readonly TextBlock _appleSiliconHint = new() { FontSize = 12, Opacity = 0.7, TextWrapping = TextWrapping.Wrap };
+    private readonly TextBlock _repairLabel = new();
+    private readonly TextBlock _repairHint = new() { FontSize = 12, Opacity = 0.7, TextWrapping = TextWrapping.Wrap };
+    private readonly Button _repair = new() { Margin = new Thickness(12, 0, 0, 0) };
     private readonly Button _openFolder = new();
     private readonly Button _done = new() { MinWidth = 120, HorizontalAlignment = HorizontalAlignment.Right, HorizontalContentAlignment = HorizontalAlignment.Center };
 
@@ -46,6 +49,7 @@ internal sealed class SettingsDialog : Grid
         Action<int> onMemoryChanged,
         Action<string> onJvmArgsChanged,
         Action<bool> onAppleSiliconChanged,
+        Action onRepair,
         Action onOpenFolder,
         Action onClosed)
     {
@@ -127,8 +131,19 @@ internal sealed class SettingsDialog : Grid
             body.Children.Add(appleSilicon);
         }
 
+        var repairText = new StackPanel { Spacing = 2 };
+        repairText.Children.Add(_repairLabel);
+        repairText.Children.Add(_repairHint);
+        _repair.Click += (_, _) =>
+        {
+            TryApplyAndClose();
+            onRepair();
+        };
+        body.Children.Add(Row(repairText, _repair));
+
         _openFolder.Click += (_, _) => onOpenFolder();
-        cardGrid.Children.Add(body);
+        // Only the content scrolls, so Done is always in view.
+        cardGrid.Children.Add(new ScrollViewer { Content = body, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled });
 
         _done.Classes.Add("accent");
         _done.Click += (_, _) => TryApplyAndClose();
@@ -146,7 +161,7 @@ internal sealed class SettingsDialog : Grid
         Grid.SetRow(footer, 1);
         cardGrid.Children.Add(footer);
 
-        card.Child = new ScrollViewer { Content = cardGrid, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
+        card.Child = cardGrid;
         Children.Add(card);
     }
 
@@ -161,8 +176,9 @@ internal sealed class SettingsDialog : Grid
         return grid;
     }
 
-    public void Open(bool russian, int memoryMb, string jvmArgs, bool appleSiliconNative)
+    public void Open(bool russian, int memoryMb, string jvmArgs, bool appleSiliconNative, bool canRepair)
     {
+        _repair.IsEnabled = canRepair;
         _appleSilicon.IsChecked = appleSiliconNative;
         _memory.Value = Math.Clamp(memoryMb > 0 ? memoryMb : _recommendedMb, _memory.Minimum, _memory.Maximum);
         _jvmArgs.Text = jvmArgs;
@@ -183,6 +199,9 @@ internal sealed class SettingsDialog : Grid
         _jvmLabel.Text = Strings.JvmArgsLabel(russian);
         _appleSiliconLabel.Text = Strings.AppleSiliconLabel(russian);
         _appleSiliconHint.Text = Strings.AppleSiliconHint(russian);
+        _repairLabel.Text = Strings.RepairLabel(russian);
+        _repairHint.Text = Strings.RepairHint(russian);
+        _repair.Content = Strings.Repair(russian);
         _openFolder.Content = Strings.OpenFolder(russian);
         _done.Content = Strings.Done(russian);
         UpdateMemoryText();

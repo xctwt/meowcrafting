@@ -4,6 +4,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
+using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Security.Cryptography;
@@ -17,6 +18,8 @@ public static class PackUpdater
 {
     private const int MaxRedirects = 5;
     private const int MaxHttpAttempts = 3;
+    private const int ParallelDownloads = 4;
+    private const long FreeSpaceMargin = 100L * 1024 * 1024;
     private const int StreamBufferSize = 81920;
     private const int UnixSymlinkFileType = 0xA000;
     private const int UnixFileTypeMask = 0xF000;
@@ -31,23 +34,27 @@ public static class PackUpdater
 
     internal static readonly HttpClient SharedHttpClient = CreateHttpClient();
 
-    public static Task ApplyAsync(
+    /// <param name="repair">Also restore configs the player or a mod changed (the changed copies are backed up).</param>
+    /// <returns>How many files were installed.</returns>
+    public static Task<int> ApplyAsync(
         string channel,
         string publicKeyPem,
         string gameDir,
         IProgress<LaunchProgress> progress,
-        CancellationToken token)
+        CancellationToken token,
+        bool repair = false)
     {
-        return ApplyWithClientAsync(channel, publicKeyPem, gameDir, progress, SharedHttpClient, token);
+        return ApplyWithClientAsync(channel, publicKeyPem, gameDir, progress, SharedHttpClient, token, repair);
     }
 
-    internal static async Task ApplyWithClientAsync(
+    internal static async Task<int> ApplyWithClientAsync(
         string channel,
         string publicKeyPem,
         string gameDir,
         IProgress<LaunchProgress> progress,
         HttpClient httpClient,
-        CancellationToken token)
+        CancellationToken token,
+        bool repair = false)
     {
         if (string.IsNullOrWhiteSpace(channel))
         {
@@ -109,7 +116,9 @@ public static class PackUpdater
         string runId = Guid.NewGuid().ToString("N");
         string stagingDir = Path.Combine(stateDir, "staging", runId);
         string stagingObjectsDir = Path.Combine(stagingDir, "objects");
-        string stagingBundlesDir = Path.Combine(stagingDir, "bundles");
+        // Downloads are kept here, named by their SHA-256, until an update finishes. An interrupted
+        // or cancelled download continues from here next time.
+        string downloadsDir = Path.Combine(stateDir, "downloads");
 
         try
         {
@@ -231,7 +240,9 @@ public static class PackUpdater
                 // Mods and configs rewrite their own .cfg files on every start. If upstream did not
                 // change a file since we installed it, keep the player's copy instead of reverting it
                 // (and re-downloading its bundle) on every launch. Mod jars are always repaired.
-                if (targetExists
+                // Repair restores the original.
+                if (!repair
+                    && targetExists
                     && !relPath.StartsWith("mods/", StringComparison.OrdinalIgnoreCase)
                     && state.ManagedFiles.TryGetValue(relPath, out InstalledFileRecord? previous)
                     && string.Equals(previous.Sha256, entry.Sha256, StringComparison.OrdinalIgnoreCase))
@@ -280,120 +291,53 @@ public static class PackUpdater
                 obsoleteCandidates.Add((kvp.Key, fullPath, kvp.Value));
             }
 
-            // Stage and verify all required bundles and content-addressed objects BEFORE touching gameDir.
-            int totalTransfers = uniqueBundleDownloads.Count + uniqueDirectDownloads.Count;
-            if (totalTransfers > 0)
+            // Download and verify everything BEFORE touching gameDir.
+            var transfers = new List<(string Sha256, long Size, Uri Uri)>();
+            foreach (PlannedBundleDownload bundleDl in uniqueBundleDownloads.Values)
             {
+                transfers.Add((bundleDl.Bundle.Sha256, bundleDl.Bundle.Size, bundleDl.Uri));
+            }
+
+            foreach (PlannedDownload dl in uniqueDirectDownloads.Values)
+            {
+                transfers.Add((dl.Sha256, dl.Size, dl.Uri));
+            }
+
+            transfers = transfers.DistinctBy(t => t.Sha256).ToList();
+            if (transfers.Count > 0)
+            {
+                FileSystemSafety.EnsureDirectoryCreatedSafely(gameDirFull, $"{SafePaths.StateDirectoryName}/downloads");
                 FileSystemSafety.EnsureDirectoryCreatedSafely(gameDirFull, $"{SafePaths.StateDirectoryName}/staging/{runId}/objects");
-                if (uniqueBundleDownloads.Count > 0)
-                {
-                    FileSystemSafety.EnsureDirectoryCreatedSafely(gameDirFull, $"{SafePaths.StateDirectoryName}/staging/{runId}/bundles");
-                }
 
-                long totalBytesToDownload = 0;
-                foreach (PlannedBundleDownload bundleDl in uniqueBundleDownloads.Values)
-                {
-                    totalBytesToDownload += bundleDl.Bundle.Size;
-                }
+                Dictionary<string, long> alreadyDownloaded = PrepareDownloadsDirectory(downloadsDir, transfers);
+                long totalBytes = transfers.Sum(t => t.Size);
+                EnsureFreeSpace(gameDirFull, totalBytes - alreadyDownloaded.Values.Sum() + installPlan.Sum(p => p.Size));
 
-                foreach (PlannedDownload dl in uniqueDirectDownloads.Values)
-                {
-                    totalBytesToDownload += dl.Size;
-                }
+                var meter = new TransferMeter(totalBytes, alreadyDownloaded, t => progress?.Report(new LaunchProgress(
+                    "Downloading modpack...",
+                    0.05 + 0.80 * ((double)t.DoneBytes / Math.Max(1, t.TotalBytes)),
+                    Transfer: t)));
 
-                long downloadedSoFar = 0;
-                int completedTransfers = 0;
+                await Parallel.ForEachAsync(
+                    transfers.OrderByDescending(t => t.Size),
+                    new ParallelOptions { MaxDegreeOfParallelism = ParallelDownloads, CancellationToken = token },
+                    async (t, ct) => await DownloadToCacheAsync(
+                        httpClient, t.Uri, downloadsDir, t.Sha256, t.Size, isLocalChannel, localManifestRoot, meter, ct)
+                        .ConfigureAwait(false)).ConfigureAwait(false);
 
                 foreach (PlannedBundleDownload bundleDl in uniqueBundleDownloads.Values)
                 {
-                    token.ThrowIfCancellationRequested();
-
-                    ManifestBundle bundle = bundleDl.Bundle;
-                    string stagedBundlePath = Path.Combine(stagingBundlesDir, $"{bundle.Sha256}.zip");
-                    double startFraction = 0.05 + 0.80 * ComputeProgressRatio(downloadedSoFar, totalBytesToDownload, completedTransfers, totalTransfers);
-
-                    Report(
-                        progress,
-                        $"Downloading bundle {bundle.Id} ({completedTransfers + 1}/{totalTransfers})...",
-                        startFraction);
-
-                    await DownloadAndVerifyObjectAsync(
-                        httpClient,
-                        bundleDl.Uri,
-                        stagedBundlePath,
-                        bundle.Sha256,
-                        bundle.Size,
-                        allowFileUri: isLocalChannel,
-                        localFileRoot: localManifestRoot,
-                        onBytesRead: bytesDelta =>
-                        {
-                            long currentBytes = downloadedSoFar + bytesDelta;
-                            double frac = 0.05 + 0.80 * ComputeProgressRatio(currentBytes, totalBytesToDownload, completedTransfers, totalTransfers);
-                            Report(
-                                progress,
-                                $"Downloading bundle {bundle.Id} ({completedTransfers + 1}/{totalTransfers})...",
-                                frac);
-                        },
-                        token: token).ConfigureAwait(false);
-
-                    Report(
-                        progress,
-                        $"Extracting bundle {bundle.Id} ({bundleDl.ExpectedObjects.Count} files)...",
-                        startFraction);
-
-                    try
-                    {
-                        await ExtractExpectedObjectsFromBundleAsync(
-                            stagedBundlePath,
-                            bundle.Id,
-                            bundleDl.ExpectedObjects,
-                            stagingObjectsDir,
-                            token).ConfigureAwait(false);
-                    }
-                    finally
-                    {
-                        FileSystemSafety.TryDeleteFile(stagedBundlePath);
-                    }
-
-                    downloadedSoFar += bundle.Size;
-                    completedTransfers++;
-                }
-
-                foreach (PlannedDownload dl in uniqueDirectDownloads.Values)
-                {
-                    token.ThrowIfCancellationRequested();
-
-                    string stagedPath = Path.Combine(stagingObjectsDir, dl.Sha256);
-                    double startFraction = 0.05 + 0.80 * ComputeProgressRatio(downloadedSoFar, totalBytesToDownload, completedTransfers, totalTransfers);
-
-                    Report(
-                        progress,
-                        $"Downloading {dl.SampleRelativePath} ({completedTransfers + 1}/{totalTransfers})...",
-                        startFraction);
-
-                    await DownloadAndVerifyObjectAsync(
-                        httpClient,
-                        dl.Uri,
-                        stagedPath,
-                        dl.Sha256,
-                        dl.Size,
-                        allowFileUri: isLocalChannel,
-                        localFileRoot: localManifestRoot,
-                        onBytesRead: bytesDelta =>
-                        {
-                            long currentBytes = downloadedSoFar + bytesDelta;
-                            double frac = 0.05 + 0.80 * ComputeProgressRatio(currentBytes, totalBytesToDownload, completedTransfers, totalTransfers);
-                            Report(
-                                progress,
-                                $"Downloading {dl.SampleRelativePath} ({completedTransfers + 1}/{totalTransfers})...",
-                                frac);
-                        },
-                        token: token).ConfigureAwait(false);
-
-                    downloadedSoFar += dl.Size;
-                    completedTransfers++;
+                    Report(progress, "Unpacking modpack files...", 0.85);
+                    await ExtractExpectedObjectsFromBundleAsync(
+                        Path.Combine(downloadsDir, bundleDl.Bundle.Sha256),
+                        bundleDl.Bundle.Id,
+                        bundleDl.ExpectedObjects,
+                        stagingObjectsDir,
+                        token).ConfigureAwait(false);
                 }
             }
+
+            string repairBackupDir = $"{SafePaths.StateDirectoryName}/repair-backup/{DateTime.Now:yyyyMMdd-HHmmss}";
 
             // Install verified files atomically.
             if (installPlan.Count > 0)
@@ -424,7 +368,7 @@ public static class PackUpdater
 
                     PlannedInstall item = installPlan[i];
                     double frac = 0.85 + (0.10 * ((double)i / installPlan.Count));
-                    Report(progress, $"Installing {item.RelativePath} ({i + 1}/{installPlan.Count})...", frac);
+                    Report(progress, $"Installing modpack files ({i + 1}/{installPlan.Count})...", frac);
 
                     FileSystemSafety.EnsureNoSymlinkInHierarchy(gameDirFull, item.RelativePath);
 
@@ -436,11 +380,21 @@ public static class PackUpdater
                         continue;
                     }
 
-                    string stagedObjectPath = Path.Combine(stagingObjectsDir, item.Sha256);
+                    string stagedObjectPath = Path.Combine(
+                        uniqueDirectDownloads.ContainsKey(item.Sha256) ? downloadsDir : stagingObjectsDir,
+                        item.Sha256);
                     string targetDir = Path.GetDirectoryName(item.TargetFullPath)!;
                     string tempSibling = Path.Combine(
                         targetDir,
                         $".{Path.GetFileName(item.TargetFullPath)}.{runId}.mc_tmp");
+
+                    if (repair && File.Exists(item.TargetFullPath)
+                        && !item.RelativePath.StartsWith("mods/", StringComparison.OrdinalIgnoreCase))
+                    {
+                        string backupRelative = $"{repairBackupDir}/{item.RelativePath}";
+                        FileSystemSafety.EnsureDirectoryCreatedSafely(gameDirFull, GetRelativeParent(backupRelative)!);
+                        File.Copy(item.TargetFullPath, Path.Combine(gameDirFull, backupRelative), overwrite: true);
+                    }
 
                     try
                     {
@@ -516,15 +470,103 @@ public static class PackUpdater
                 ManagedFiles = newManagedFiles
             };
             newState.SaveAtomic(statePath);
+            FileSystemSafety.TryDeleteDirectoryRecursive(downloadsDir);
 
             string summary = installPlan.Count == 0 && obsoleteCandidates.Count == 0
                 ? $"Up to date ({manifest.Version})."
                 : $"Updated to {manifest.Version}.";
             Report(progress, summary, 1.0);
+            return installPlan.Count;
         }
         finally
         {
             FileSystemSafety.TryDeleteDirectoryRecursive(stagingDir);
+        }
+    }
+
+    /// <summary>Drops leftovers this update doesn't need and returns the bytes already present per object.</summary>
+    private static Dictionary<string, long> PrepareDownloadsDirectory(
+        string downloadsDir,
+        List<(string Sha256, long Size, Uri Uri)> transfers)
+    {
+        var sizes = transfers.ToDictionary(t => t.Sha256, t => t.Size, StringComparer.Ordinal);
+        var present = new Dictionary<string, long>(StringComparer.Ordinal);
+        foreach (FileInfo file in new DirectoryInfo(downloadsDir).GetFiles())
+        {
+            bool partial = file.Name.EndsWith(PartialSuffix, StringComparison.Ordinal);
+            string sha256 = partial ? file.Name[..^PartialSuffix.Length] : file.Name;
+            if (!sizes.TryGetValue(sha256, out long size)
+                || FileSystemSafety.IsReparsePointOrSymlink(file)
+                || (partial ? file.Length > size : file.Length != size))
+            {
+                file.Delete();
+                continue;
+            }
+
+            present[sha256] = Math.Max(file.Length, present.GetValueOrDefault(sha256));
+        }
+
+        return present;
+    }
+
+    private const string PartialSuffix = ".part";
+
+    private static async Task DownloadToCacheAsync(
+        HttpClient httpClient,
+        Uri uri,
+        string downloadsDir,
+        string sha256,
+        long size,
+        bool isLocalChannel,
+        string? localManifestRoot,
+        TransferMeter meter,
+        CancellationToken token)
+    {
+        string finalPath = Path.Combine(downloadsDir, sha256);
+        string partialPath = finalPath + PartialSuffix;
+        FileSystemSafety.EnsureFileNotSymlink(finalPath);
+        FileSystemSafety.EnsureFileNotSymlink(partialPath);
+
+        if (File.Exists(finalPath))
+        {
+            (string hash, _) = await Hashing.ComputeFileSha256Async(finalPath, token).ConfigureAwait(false);
+            if (string.Equals(hash, sha256, StringComparison.OrdinalIgnoreCase))
+            {
+                meter.Report(sha256, size);
+                return;
+            }
+
+            File.Delete(finalPath);
+        }
+
+        await DownloadAndVerifyObjectAsync(
+            httpClient,
+            uri,
+            partialPath,
+            sha256,
+            size,
+            allowFileUri: isLocalChannel,
+            localFileRoot: localManifestRoot,
+            onBytesRead: bytes => meter.Report(sha256, bytes),
+            token: token).ConfigureAwait(false);
+        File.Move(partialPath, finalPath, overwrite: true);
+    }
+
+    private static void EnsureFreeSpace(string gameDir, long bytes)
+    {
+        long free;
+        try
+        {
+            free = InstallLocation.FreeBytes(gameDir);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            return; // Unknown: let the download try.
+        }
+
+        if (free < bytes + FreeSpaceMargin)
+        {
+            throw new NotEnoughSpaceException(bytes + FreeSpaceMargin, free);
         }
     }
 
@@ -769,24 +811,110 @@ public static class PackUpdater
             return;
         }
 
+        long highestLength = 0;
         await ExecuteWithRetryAsync(async attemptToken =>
         {
-            FileSystemSafety.TryDeleteFile(stagedPath);
+            await DownloadResumableAsync(httpClient, uri, stagedPath, expectedSha256, expectedSize, total =>
+            {
+                highestLength = Math.Max(highestLength, total);
+                onBytesRead(total);
+            }, attemptToken).ConfigureAwait(false);
+            return true;
+        }, token, () => highestLength).ConfigureAwait(false);
+    }
 
-            (HttpResponseMessage response, _) =
-                await SendGetWithSafeRedirectsAsync(httpClient, uri, pinSameHostReleaseBase: false, attemptToken).ConfigureAwait(false);
+    /// <summary>
+    /// One download attempt. Continues a partial <paramref name="partialPath"/> with an HTTP range request
+    /// and leaves it in place on network errors or cancellation; a file that fails verification is deleted.
+    /// </summary>
+    private static async Task DownloadResumableAsync(
+        HttpClient httpClient,
+        Uri uri,
+        string partialPath,
+        string expectedSha256,
+        long expectedSize,
+        Action<long> onBytesRead,
+        CancellationToken token)
+    {
+        var buffer = new byte[StreamBufferSize];
+        using var hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        await using var dest = new FileStream(partialPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, StreamBufferSize, useAsync: true);
+        if (dest.Length > expectedSize)
+        {
+            dest.SetLength(0);
+        }
+
+        int read;
+        while ((read = await dest.ReadAsync(buffer, token).ConfigureAwait(false)) > 0)
+        {
+            hasher.AppendData(buffer, 0, read);
+            KeepAlive();
+        }
+
+        long total = dest.Position;
+        bool resumed = total > 0;
+
+        if (total < expectedSize)
+        {
+            (HttpResponseMessage response, _) = await SendGetWithSafeRedirectsAsync(
+                httpClient, uri, pinSameHostReleaseBase: false, token, resumed ? total : null).ConfigureAwait(false);
             using (response)
             {
+                bool continues = resumed
+                    && response.StatusCode == HttpStatusCode.PartialContent
+                    && response.Content.Headers.ContentRange?.From == total;
+                if (resumed && !continues)
+                {
+                    // The server sent the whole file or refused the range: start this file over.
+                    dest.SetLength(0);
+                    dest.Position = 0;
+                    hasher.GetHashAndReset();
+                    total = 0;
+                    resumed = false;
+                    if (response.StatusCode is HttpStatusCode.PartialContent or HttpStatusCode.RequestedRangeNotSatisfiable)
+                    {
+                        throw new IOException($"The server did not continue the download of '{uri}'.");
+                    }
+                }
+
                 if (!response.IsSuccessStatusCode)
                 {
                     throw new HttpStatusException(response.StatusCode, $"Failed to download '{uri}': HTTP {(int)response.StatusCode} {response.ReasonPhrase}.");
                 }
 
-                await using Stream source = await response.Content.ReadAsStreamAsync(attemptToken).ConfigureAwait(false);
-                await WriteAndVerifyStreamAsync(source, stagedPath, expectedSha256, expectedSize, onBytesRead, attemptToken).ConfigureAwait(false);
-                return true;
+                await using Stream source = await response.Content.ReadAsStreamAsync(token).ConfigureAwait(false);
+                while ((read = await source.ReadAsync(buffer, token).ConfigureAwait(false)) > 0)
+                {
+                    KeepAlive();
+                    total += read;
+                    if (total > expectedSize)
+                    {
+                        dest.SetLength(0);
+                        throw new InvalidDataException($"Object exceeded expected size of {expectedSize} bytes.");
+                    }
+
+                    hasher.AppendData(buffer, 0, read);
+                    await dest.WriteAsync(buffer.AsMemory(0, read), token).ConfigureAwait(false);
+                    onBytesRead(total);
+                }
             }
-        }, token).ConfigureAwait(false);
+
+            await dest.FlushAsync(token).ConfigureAwait(false);
+        }
+
+        if (total != expectedSize)
+        {
+            throw new IOException($"The download of '{uri}' ended early ({total} of {expectedSize} bytes).");
+        }
+
+        string actualHash = Convert.ToHexStringLower(hasher.GetHashAndReset());
+        if (!string.Equals(actualHash, expectedSha256, StringComparison.OrdinalIgnoreCase))
+        {
+            dest.SetLength(0);
+            string message = $"Object SHA-256 mismatch (expected {expectedSha256}, got {actualHash}).";
+            // A damaged partial file is worth one clean retry; a bad complete download is not.
+            throw resumed ? new IOException(message) : new InvalidDataException(message);
+        }
     }
 
     private static async Task WriteAndVerifyStreamAsync(
@@ -850,7 +978,8 @@ public static class PackUpdater
         HttpClient httpClient,
         Uri initialUri,
         bool pinSameHostReleaseBase,
-        CancellationToken token)
+        CancellationToken token,
+        long? rangeFrom = null)
     {
         Uri current = initialUri;
         Uri effectiveBaseUri = initialUri;
@@ -864,6 +993,11 @@ public static class PackUpdater
             }
 
             using var request = new HttpRequestMessage(HttpMethod.Get, current);
+            if (rangeFrom is { } from)
+            {
+                request.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(from, null);
+            }
+
             HttpResponseMessage response = await httpClient
                 .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token)
                 .ConfigureAwait(false);
@@ -932,9 +1066,11 @@ public static class PackUpdater
 
     private static async Task<T> ExecuteWithRetryAsync<T>(
         Func<CancellationToken, Task<T>> operation,
-        CancellationToken callerToken)
+        CancellationToken callerToken,
+        Func<long>? bytesReceived = null)
     {
         Exception? lastError = null;
+        long lastBytes = 0;
 
         for (int attempt = 1; attempt <= MaxHttpAttempts; attempt++)
         {
@@ -959,6 +1095,13 @@ public static class PackUpdater
             catch (Exception ex) when (ex is HttpRequestException or HttpStatusException or TaskCanceledException or OperationCanceledException or IOException)
             {
                 lastError = ex;
+                // A connection that keeps dropping but still moves forward gets its attempts back.
+                if (bytesReceived?.Invoke() is { } bytes && bytes > lastBytes)
+                {
+                    lastBytes = bytes;
+                    attempt = 1;
+                }
+
                 if (attempt == MaxHttpAttempts)
                 {
                     break;
@@ -985,21 +1128,6 @@ public static class PackUpdater
     {
         int lastSlash = relativePath.LastIndexOf('/');
         return lastSlash <= 0 ? null : relativePath.Substring(0, lastSlash);
-    }
-
-    private static double ComputeProgressRatio(long currentBytes, long totalBytes, int completedFiles, int totalFiles)
-    {
-        if (totalBytes > 0)
-        {
-            return Math.Clamp((double)currentBytes / totalBytes, 0.0, 1.0);
-        }
-
-        if (totalFiles > 0)
-        {
-            return Math.Clamp((double)completedFiles / totalFiles, 0.0, 1.0);
-        }
-
-        return 1.0;
     }
 
     private static void Report(IProgress<LaunchProgress>? progress, string message, double? fraction)

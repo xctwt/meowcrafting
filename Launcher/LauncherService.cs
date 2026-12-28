@@ -7,7 +7,10 @@ using CmlLib.Core.Auth;
 
 namespace Meowcrafting;
 
-public sealed record LaunchProgress(string Message, double? Fraction, SignInCode? SignIn = null, string? SignedInAs = null);
+/// <param name="Transfer">Set while the modpack downloads: size, speed and time left.</param>
+/// <param name="UpdateFailed">Set when the update failed and the installed version starts instead: the reason.</param>
+public sealed record LaunchProgress(string Message, double? Fraction, SignInCode? SignIn = null, string? SignedInAs = null,
+    TransferProgress? Transfer = null, string? UpdateFailed = null);
 
 /// <summary>Build-time distribution settings, embedded from Assets/channel.json.</summary>
 internal sealed class ChannelConfig
@@ -142,7 +145,8 @@ public sealed partial class LauncherService
 
     private string EnsureInstallDir()
     {
-        var dir = InstallLocation.Resolve(_settings.InstallDir, Russian);
+        var installed = _settings.InstallDir is { Length: > 0 } existing && HasCompleteInstall(GameDirOf(existing));
+        var dir = InstallLocation.Resolve(_settings.InstallDir, Russian, installed);
         if (!string.Equals(dir, _settings.InstallDir, StringComparison.OrdinalIgnoreCase))
         {
             _settings.InstallDir = dir;
@@ -150,6 +154,9 @@ public sealed partial class LauncherService
         }
         return dir;
     }
+
+    /// <summary>The game folder from the settings, or null before the first install. Never touches the disk.</summary>
+    private string? KnownGameDir => _settings.InstallDir is { Length: > 0 } root ? GameDirOf(root) : null;
 
     private static string GameDirOf(string root) => Path.Combine(root, "game");
 
@@ -190,8 +197,98 @@ public sealed partial class LauncherService
         };
     }
 
-    public async Task PlayAsync(IProgress<LaunchProgress> progress, CancellationToken token, Action<GameExit>? onGameExit = null)
+    /// <summary>
+    /// Restores modpack files and configs, Java and Minecraft files. Worlds, options, keybinds and the
+    /// server list stay; replaced configs are copied to .meowcrafting/repair-backup.
+    /// </summary>
+    /// <returns>How many modpack files were restored.</returns>
+    public Task<int> RepairAsync(IProgress<LaunchProgress> progress, CancellationToken token) => ExplainErrorsAsync(async () =>
     {
+        GameLog.BeginSession();
+        GameLog.Info("Repair started.");
+        var root = EnsureInstallDir();
+        var gameDir = GameDirOf(root);
+        Directory.CreateDirectory(gameDir);
+        ThrowIfGameRunning(gameDir);
+        int restored;
+        try
+        {
+            restored = await PackUpdater.ApplyAsync(_channel.ManifestUrl, _channel.PublicKeyPem, gameDir,
+                new Scaled(progress, 0.0, 0.5), token, repair: true);
+        }
+        catch (PackLockedException e) { throw new InvalidOperationException(PackLockedText, e); }
+        await GameRunner.RunAsync(root, gameDir, AutoMemoryMb(), _channel.Server, MSession.CreateOfflineSession("Repair"),
+            new Scaled(progress, 0.5, 1.0), token, preferNativeArm64: UseAppleSiliconNative, repairOnly: true);
+        GameLog.Info($"Repair finished, {restored} modpack files restored.");
+        return restored;
+    }, token);
+
+    public Task PlayAsync(IProgress<LaunchProgress> progress, CancellationToken token, Action<GameExit>? onGameExit = null) =>
+        ExplainErrorsAsync(async () => { await PlayCoreAsync(progress, token, onGameExit); return 0; }, token);
+
+    /// <summary>HttpClient reports a timeout as a cancellation. Only the Cancel button may look like one.</summary>
+    private async Task<T> ExplainErrorsAsync<T>(Func<Task<T>> work, CancellationToken token)
+    {
+        try { return await work(); }
+        catch (Exception e) when (!token.IsCancellationRequested && e is OperationCanceledException or NotEnoughSpaceException)
+        {
+            throw new InvalidOperationException(Explain(e), e);
+        }
+    }
+
+    private string Explain(Exception e) => e switch
+    {
+        OperationCanceledException => Russian
+            ? "Сервер не ответил вовремя. Проверьте интернет и попробуйте ещё раз. Загруженные файлы сборки сохранены."
+            : "The connection timed out. Check your internet and try again. Modpack files you already downloaded are kept.",
+        NotEnoughSpaceException s => Russian
+            ? $"Мало места на диске: нужно {s.RequiredBytes >> 20} МБ, свободно {s.FreeBytes >> 20} МБ."
+            : $"Not enough disk space: {s.RequiredBytes >> 20} MB needed, {s.FreeBytes >> 20} MB free.",
+        _ => e.Message,
+    };
+
+    private string PackLockedText => Russian
+        ? "Игра уже устанавливается или обновляется в другом окне Meowcrafting."
+        : "Another Meowcrafting window is already installing or updating the game.";
+
+    private void ThrowIfGameRunning(string gameDir)
+    {
+        if (GameRunner.IsGameRunning(gameDir))
+            throw new InvalidOperationException(Russian
+                ? "Minecraft уже запущен. Закройте его и попробуйте ещё раз."
+                : "Minecraft is already running. Close it and try again.");
+    }
+
+    /// <summary>Zips logs, crash reports and system details. Returns the zip's path.</summary>
+    public string SaveReport()
+    {
+        var gameDir = KnownGameDir is { } dir && Directory.Exists(dir) ? dir : null;
+        var managed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        string free = "unknown";
+        if (gameDir is not null)
+        {
+            managed.UnionWith(Meowcrafting.Updates.UpdaterState.Load(Path.Combine(gameDir, ".meowcrafting", "state.json")).ManagedFiles.Keys);
+            try { free = $"{InstallLocation.FreeBytes(gameDir) >> 20} MB"; } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        }
+        var details = string.Join(Environment.NewLine,
+            $"Meowcrafting report, {DateTime.Now:yyyy-MM-dd HH:mm:ss zzz}",
+            $"Launcher: {LauncherVersion}",
+            $"Modpack: {InstalledPackVersion() ?? "not installed"}",
+            $"System: {System.Runtime.InteropServices.RuntimeInformation.OSDescription} ({System.Runtime.InteropServices.RuntimeInformation.OSArchitecture})",
+            $"System memory: {GC.GetGCMemoryInfo().TotalAvailableMemoryBytes >> 20} MB",
+            $"Game memory: {(MemoryMb > 0 ? $"{MemoryMb} MB (set by player)" : $"{AutoMemoryMb()} MB (automatic)")}",
+            $"Java arguments: {(string.IsNullOrWhiteSpace(JvmArgs) ? "default" : JvmArgs)}",
+            $"Account: {(UseMicrosoft ? "Microsoft" : "nickname")}",
+            IsAppleSilicon ? $"Apple Silicon mode: {(UseAppleSiliconNative ? "on" : "off")}" : "",
+            $"Game folder: {gameDir ?? "not created"}",
+            $"Free disk space: {free}",
+            "");
+        return BugReport.Save(gameDir, details, managed);
+    }
+
+    private async Task PlayCoreAsync(IProgress<LaunchProgress> progress, CancellationToken token, Action<GameExit>? onGameExit)
+    {
+        GameLog.BeginSession();
         GameLog.Info($"Play pressed ({(UseMicrosoft ? "Microsoft" : "nickname")}, {Environment.OSVersion}, {System.Runtime.InteropServices.RuntimeInformation.OSArchitecture}).");
         var nickname = (Nickname ?? "").Trim();
         if (!UseMicrosoft && !NicknamePattern().IsMatch(nickname))
@@ -205,10 +302,7 @@ public sealed partial class LauncherService
 
         // One game at a time, even across launcher windows or restarts. Checked before the
         // modpack update so files are never replaced under a running game.
-        if (GameRunner.IsGameRunning(gameDir))
-            throw new InvalidOperationException(Russian
-                ? "Minecraft уже запущен. Закройте его, прежде чем запускать снова."
-                : "Minecraft is already running. Close it before starting it again.");
+        ThrowIfGameRunning(gameDir);
 
         // Sign in first, so a failed login doesn't cost the player a 600 MB download.
         MSession session;
@@ -249,12 +343,10 @@ public sealed partial class LauncherService
         {
             await PackUpdater.ApplyAsync(_channel.ManifestUrl, _channel.PublicKeyPem, gameDir, packProgress, token);
         }
-        catch (PackLockedException)
+        catch (PackLockedException e)
         {
             // Never play while another window is rewriting the files.
-            throw new InvalidOperationException(Russian
-                ? "Игра уже устанавливается или обновляется в другом окне Meowcrafting."
-                : "Another Meowcrafting window is already installing or updating the game.");
+            throw new InvalidOperationException(PackLockedText, e);
         }
         catch (Exception e) when (!token.IsCancellationRequested
             && HasCompleteInstall(gameDir))
@@ -263,8 +355,8 @@ public sealed partial class LauncherService
             // play the installed version instead of locking the player out.
             GameLog.Info($"Modpack update failed, playing the installed version: {e.Message}");
             progress.Report(new LaunchProgress(Russian
-                ? $"Обновление не удалось ({e.Message}). Запускаем установленную версию..."
-                : $"Update failed ({e.Message}). Starting the installed version...", null));
+                ? "Запускаем установленную версию..."
+                : "Starting the installed version...", null, UpdateFailed: Explain(e)));
         }
         token.ThrowIfCancellationRequested();
 
@@ -298,7 +390,8 @@ public sealed partial class LauncherService
     {
         try
         {
-            var path = Path.Combine(GameDirOf(EnsureInstallDir()), ".meowcrafting", "state.json");
+            if (KnownGameDir is not { } gameDir) return null;
+            var path = Path.Combine(gameDir, ".meowcrafting", "state.json");
             if (!File.Exists(path)) return null;
             var state = Meowcrafting.Updates.UpdaterState.Load(path);
             return state.LastSequence > 0 && !string.IsNullOrWhiteSpace(state.LastVersion) ? state.LastVersion : null;
@@ -307,11 +400,7 @@ public sealed partial class LauncherService
     }
 
     /// <summary>True while a Minecraft started from this install is running (any launcher instance).</summary>
-    public bool IsGameRunning()
-    {
-        try { return GameRunner.IsGameRunning(GameDirOf(EnsureInstallDir())); }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException) { return false; }
-    }
+    public bool IsGameRunning() => KnownGameDir is { } gameDir && GameRunner.IsGameRunning(gameDir);
 
     /// <summary>Name of the signed-in Microsoft account, or null.</summary>
     public string? MicrosoftAccountName => _microsoft.CachedName;

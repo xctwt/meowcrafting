@@ -2,13 +2,16 @@
 
 internal static class InstallLocation
 {
-    internal const long GiB = 1024L * 1024 * 1024;
+    internal const long MiB = 1024L * 1024;
+    internal const long GiB = 1024 * MiB;
     internal static string Choose(string? existing, IEnumerable<string> folders,
-        Func<string,long> available, Func<string,bool> writable, bool russian)
+        Func<string,long> available, Func<string,bool> writable, bool russian, bool installed = false)
     {
         bool first = string.IsNullOrEmpty(existing);
         // Java, native libraries, assets, staging copies and some room for worlds.
-        var required = (first ? 5 : 2) * GiB;
+        // A finished install only needs room to run; updates check their own space.
+        long required = first ? 5 * GiB : installed ? 200 * MiB : 2 * GiB;
+        string size = required >= GiB ? $"{required/GiB} {(russian ? "ГиБ" : "GiB")}" : $"{required/MiB} {(russian ? "МиБ" : "MiB")}";
         foreach(var folder in first ? folders : new[]{existing!})
         {
             try
@@ -19,8 +22,8 @@ internal static class InstallLocation
         }
         string where = first ? "" : $" ({existing})";
         throw new IOException(russian
-            ? $"Нет доступной папки для игры{where}. Нужно {required/GiB} ГиБ свободного места и доступ для записи."
-            : $"No writable game folder{where}. Make sure the drive is available and has {required/GiB} GiB free.");
+            ? $"Нет доступной папки для игры{where}. Нужно {size} свободного места и доступ для записи."
+            : $"No writable game folder{where}. Make sure the drive is available and has {size} free.");
     }
 
     internal static IEnumerable<string> Candidates()
@@ -44,6 +47,16 @@ internal static class InstallLocation
         return true;
     }
 
-    internal static string Resolve(string? previous,bool russian) =>
-        Choose(previous,Candidates(),path => new DriveInfo(Path.GetPathRoot(path)!).AvailableFreeSpace,Writable,russian);
+    /// <summary>Free space on the drive holding a folder.</summary>
+    internal static long FreeBytes(string path)
+    {
+        if (OperatingSystem.IsWindows()) return new DriveInfo(Path.GetPathRoot(path)!).AvailableFreeSpace;
+        // macOS and Linux mount drives at folders: ask about the nearest folder that exists.
+        string? folder = path;
+        while (folder is not null && !Directory.Exists(folder)) folder = Path.GetDirectoryName(folder);
+        return new DriveInfo(folder ?? "/").AvailableFreeSpace;
+    }
+
+    internal static string Resolve(string? previous,bool russian,bool installed) =>
+        Choose(previous,Candidates(),FreeBytes,Writable,russian,installed);
 }
