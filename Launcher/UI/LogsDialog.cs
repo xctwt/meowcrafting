@@ -21,6 +21,7 @@ internal sealed class LogsDialog : Grid
         VerticalContentAlignment = VerticalAlignment.Top,
     };
     private readonly Button _copy = new() { MinWidth = 100, HorizontalContentAlignment = HorizontalAlignment.Center };
+    private readonly Button _report = new() { MinWidth = 100, HorizontalContentAlignment = HorizontalAlignment.Center };
     private readonly Button _openFolder = new();
     private readonly Button _close = new() { MinWidth = 100, HorizontalContentAlignment = HorizontalAlignment.Center };
     private readonly TextBlock _copied = new() { FontSize = 12, Opacity = 0.7, VerticalAlignment = VerticalAlignment.Center };
@@ -29,7 +30,8 @@ internal sealed class LogsDialog : Grid
     private bool _dirty;
     private bool _russian;
 
-    public LogsDialog(Action onClosed)
+    /// <param name="onSaveReport">Saves a report and returns whether it worked.</param>
+    public LogsDialog(Func<System.Threading.Tasks.Task<bool>> onSaveReport, Action onClosed)
     {
         _onClosed = onClosed;
         IsVisible = false;
@@ -54,7 +56,13 @@ internal sealed class LogsDialog : Grid
         Grid.SetRow(_text, 1);
         grid.Children.Add(_text);
 
-        _copy.Classes.Add("accent");
+        _report.Classes.Add("accent");
+        _report.Click += async (_, _) =>
+        {
+            _report.IsEnabled = false;
+            _copied.Text = await onSaveReport() ? Strings.ReportSaved(_russian) : Strings.ReportFailed(_russian);
+            _report.IsEnabled = true;
+        };
         _copy.Click += async (_, _) => await CopyAsync();
         _openFolder.Click += (_, _) =>
         {
@@ -62,14 +70,17 @@ internal sealed class LogsDialog : Grid
             catch (Exception) { }
         };
         _close.Click += (_, _) => Close();
-        var buttons = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,8,Auto,8,*,Auto"), Margin = new Thickness(0, 12, 0, 0) };
+        var buttons = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,8,Auto,8,Auto,8,*,Auto"), Margin = new Thickness(0, 12, 0, 0) };
+        buttons.Children.Add(_report);
+        Grid.SetColumn(_copy, 2);
         buttons.Children.Add(_copy);
-        Grid.SetColumn(_openFolder, 2);
+        Grid.SetColumn(_openFolder, 4);
         buttons.Children.Add(_openFolder);
-        Grid.SetColumn(_copied, 4);
-        _copied.Margin = new Thickness(12, 0, 0, 0);
+        Grid.SetColumn(_copied, 6);
+        _copied.Margin = new Thickness(4, 0, 8, 0);
+        _copied.TextTrimming = TextTrimming.CharacterEllipsis;
         buttons.Children.Add(_copied);
-        Grid.SetColumn(_close, 5);
+        Grid.SetColumn(_close, 7);
         buttons.Children.Add(_close);
         Grid.SetRow(buttons, 2);
         grid.Children.Add(buttons);
@@ -107,6 +118,7 @@ internal sealed class LogsDialog : Grid
     {
         _russian = russian;
         _title.Text = Strings.LogsTitle(russian);
+        _report.Content = Strings.SaveReport(russian);
         _copy.Content = Strings.CopyLog(russian);
         _openFolder.Content = Strings.OpenFolder(russian);
         _close.Content = Strings.Close(russian);
@@ -131,7 +143,7 @@ internal sealed class LogsDialog : Grid
         {
             if (TopLevel.GetTopLevel(anchor)?.Clipboard is { } clipboard)
             {
-                await clipboard.SetTextAsync(GameLog.Text());
+                await clipboard.SetTextAsync(BugReport.Redact(GameLog.Text()));
                 return true;
             }
         }

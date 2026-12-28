@@ -15,14 +15,45 @@ internal static class Strings
     public static string LogsTitle(bool ru) => ru ? "Логи" : "Logs";
     public static string LogsEmpty(bool ru) => ru ? "Пока пусто. Логи появятся после нажатия «Играть»." : "Nothing yet. Logs appear after you press Play.";
     public static string CopyLog(bool ru) => ru ? "Копировать" : "Copy";
-    public static string CopyLogButton(bool ru) => ru ? "Копировать лог" : "Copy log";
+    public static string SaveReport(bool ru) => ru ? "Сохранить отчёт" : "Save report";
+    public static string ReportSaved(bool ru) => ru ? "Отчёт сохранён" : "Report saved";
+    public static string ReportFailed(bool ru) => ru ? "Не удалось сохранить отчёт" : "Could not save the report";
+    public static string Downloading(TransferProgress t, bool ru)
+    {
+        long done = t.DoneBytes >> 20, total = Math.Max(1, t.TotalBytes >> 20);
+        var text = ru ? $"Загрузка сборки: {done} из {total} МБ" : $"Downloading the modpack: {done} of {total} MB";
+        if (t.Remaining is not { } left) return text;
+        var speed = (t.BytesPerSecond / (1 << 20)).ToString("0.0", System.Globalization.CultureInfo.InvariantCulture);
+        int seconds = (int)Math.Ceiling(left.TotalSeconds), minutes = (int)Math.Ceiling(left.TotalMinutes);
+        var time = seconds < 60 ? (ru ? $"{seconds} с" : $"{seconds} s")
+            : minutes < 60 ? (ru ? $"{minutes} мин" : $"{minutes} min")
+            : ru ? $"{minutes / 60} ч {minutes % 60} мин" : $"{minutes / 60} h {minutes % 60} min";
+        return ru ? $"{text} · {speed} МБ/с · осталось {time}" : $"{text} · {speed} MB/s · {time} left";
+    }
+    public static string UpdateFailedPlayingOld(string? version, bool ru) => ru
+        ? $"Сборка не обновилась. Запущена версия {version ?? "?"}"
+        : $"The modpack didn't update. You're playing {version ?? "the installed version"}";
+    public static string UpdateFailedPlayingOldDetail(string reason, bool ru) => ru
+        ? $"{reason}\nЕсли сервер не пускает, закройте игру и нажмите «Играть» ещё раз."
+        : $"{reason}\nIf the server won't let you in, close the game and press Play again.";
+    public static string Repair(bool ru) => ru ? "Починить" : "Repair";
+    public static string RepairLabel(bool ru) => ru ? "Починить игру" : "Repair the game";
+    public static string RepairHint(bool ru) => ru
+        ? "Возвращает файлы и конфиги сборки. Миры и управление останутся."
+        : "Restores modpack files and configs. Keeps worlds and controls.";
+    public static string RepairingStatus(bool ru) => ru ? "Проверка файлов..." : "Checking files...";
+    public static string RepairDone(int files, bool ru) => files == 0
+        ? (ru ? "Проверка завершена, все файлы в порядке" : "Repair finished, all files were fine")
+        : ru ? $"Готово, восстановлено файлов: {files}" : $"Repair finished, files restored: {files}";
+    public static string RepairFailed(bool ru) => ru ? "Не удалось починить игру" : "Could not repair the game";
+    public static string RepairCancelled(bool ru) => ru ? "Проверка отменена" : "Repair cancelled";
     public static string ViewLog(bool ru) => ru ? "Открыть логи" : "View log";
     public static string LogCopied(bool ru) => ru ? "Скопировано" : "Copied";
     public static string Close(bool ru) => ru ? "Закрыть" : "Close";
     public static string GameCrashed(bool ru) => ru ? "Игра вылетела" : "The game crashed";
     public static string GameCrashedDetail(int code, bool ru) => ru
-        ? $"Код выхода {code}. Скопируйте лог и отправьте его администраторам."
-        : $"Exit code {code}. Copy the log and send it to the admins.";
+        ? $"Код выхода {code}. Сохраните отчёт и отправьте файл администраторам."
+        : $"Exit code {code}. Save a report and send the file to the admins.";
     public static string AppleSiliconFailed(bool ru) => ru ? "Режим Apple Silicon не сработал" : "Apple Silicon mode didn't work";
     public static string AppleSiliconFailedDetail(bool ru) => ru
         ? "Лаунчер переключился на режим Intel (Rosetta). Нажмите «Играть» ещё раз."
@@ -46,7 +77,7 @@ internal static class Strings
     public static string Running(bool ru) => ru ? "Игра запущена" : "Running";
     public static string GameRunningStatus(bool ru) => ru ? "Minecraft запущен" : "Minecraft is running";
     public static string Cancel(bool ru) => ru ? "Отмена" : "Cancel";
-    public static string Cancelling(bool ru) => ru ? "Отмена запуска..." : "Cancelling launch...";
+    public static string Cancelling(bool ru) => ru ? "Отмена..." : "Cancelling...";
     public static string LaunchingStatus(bool ru) => ru ? "Подготовка игры..." : "Preparing launch...";
     public static string CancelledStatus(bool ru) => ru ? "Запуск отменён" : "Launch cancelled";
 

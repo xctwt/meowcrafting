@@ -16,7 +16,6 @@ internal static class Program
             SelfUpdater.CleanupOldBinary();
             return SelfUpdateTest.Run(args).GetAwaiter().GetResult();
         }
-        SelfUpdater.CleanupOldBinary();
         if (args.Length > 0 && args[0] == "--verify-install")
             return InstallSmokeTest.Run(args).GetAwaiter().GetResult();
         if (!SingleInstance.TryAcquire())
@@ -25,6 +24,8 @@ internal static class Program
             SingleInstance.SignalExisting();
             return 0;
         }
+        // After the lock: a second copy must not touch the running launcher's log.
+        SelfUpdater.CleanupOldBinary();
         var builder = AppBuilder.Configure<LauncherApp>().UsePlatformDetect();
         // Native system font on Windows (Segoe UI Variable on 11, Segoe UI on 10); Inter elsewhere.
         builder = OperatingSystem.IsWindows()

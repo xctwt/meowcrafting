@@ -118,7 +118,8 @@ internal static class Java8Runtime
         HttpClient httpClient,
         PlatformInfo platform,
         Action<string, double?> report,
-        CancellationToken token)
+        CancellationToken token,
+        bool reinstall = false)
     {
         token.ThrowIfCancellationRequested();
 
@@ -133,7 +134,7 @@ internal static class Java8Runtime
         // Separate folder for arm64 so switching back to Rosetta keeps the x64 Java.
         var installDir = Path.Combine(runtimeBase, platform.NativeArm64 ? "java8-arm64" : "java8");
 
-        var cachedExe = TryGetCachedExecutable(installDir, platform);
+        var cachedExe = reinstall ? null : TryGetCachedExecutable(installDir, platform);
         if (cachedExe is not null)
         {
             report("Java 8 runtime ready.", 1.0);

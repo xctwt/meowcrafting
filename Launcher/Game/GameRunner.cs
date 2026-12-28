@@ -53,6 +53,7 @@ public static class GameRunner
     private static bool HasNativeFailureMarker(string text) =>
         NativeFailureMarkers.Any(m => text.Contains(m, StringComparison.OrdinalIgnoreCase));
 
+    /// <param name="repairOnly">Check Java and every Minecraft file against the official lists, then stop without starting the game.</param>
     public static async Task RunAsync(
         string root,
         string gameDir,
@@ -63,7 +64,8 @@ public static class GameRunner
         CancellationToken token,
         IReadOnlyList<string>? extraJvmArgs = null,
         Action<GameExit>? onExit = null,
-        bool preferNativeArm64 = false)
+        bool preferNativeArm64 = false,
+        bool repairOnly = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(root);
         ArgumentException.ThrowIfNullOrWhiteSpace(gameDir);
@@ -106,6 +108,15 @@ public static class GameRunner
         }
 
         javaPath ??= await Java8Runtime.EnsureAsync(fullRoot, SharedHttpClient, platform, ReportJava, token).ConfigureAwait(false);
+        if (repairOnly)
+        {
+            try { await Java8Runtime.ProbeAsync(javaPath, token).ConfigureAwait(false); }
+            catch (Exception e) when (!token.IsCancellationRequested)
+            {
+                GameLog.Info($"Java doesn't run, downloading it again: {e.Message}");
+                javaPath = await Java8Runtime.EnsureAsync(fullRoot, SharedHttpClient, platform, ReportJava, token, reinstall: true).ConfigureAwait(false);
+            }
+        }
         var rulesContext = Java8Runtime.CreateRulesContext(platform);
 
         token.ThrowIfCancellationRequested();
@@ -114,69 +125,15 @@ public static class GameRunner
         var mcPath = new MinecraftPath(fullRoot);
         mcPath.CreateDirs();
 
-        var launcher = CreateLauncher(mcPath, rulesContext);
-
-        // Phase 3: Install Minecraft 1.7.10 + Forge 10.13.4.1614 (0.25 -> 0.65)
-        Report(progress, "Checking Minecraft 1.7.10 and Forge...", 0.25);
-
-        var forgeProgress = new CallbackProgress<InstallerProgressChangedEventArgs>(e =>
-        {
-            var fraction = e.TotalTasks > 0
-                ? Math.Clamp((double)e.ProgressedTasks / e.TotalTasks, 0.0, 1.0)
-                : (double?)null;
-            var label = string.IsNullOrWhiteSpace(e.Name)
-                ? "Installing Forge 1.7.10..."
-                : $"Installing {e.Name}...";
-            ReportScaled(progress, label, fraction, 0.25, 0.65);
-        });
-
-        var forgeOptions = new ForgeInstallOptions
-        {
-            JavaPath = javaPath,
-            RulesContext = rulesContext,
-            RulesEvaluator = launcher.RulesEvaluator,
-            FileProgress = forgeProgress,
-            CancellationToken = token,
-            SkipIfAlreadyInstalled = true
-        };
-
-        var installedVersionId = await InstallForgeWithoutAdAsync(launcher, forgeOptions, token)
-            .ConfigureAwait(false);
+        // Phase 3: Minecraft 1.7.10 + Forge 10.13.4.1614 (0.25 -> 0.90)
+        // Once installed, everything needed is on disk: no Forge or Mojang version lists, so the
+        // game starts offline or while their sites are down. Missing files are still downloaded.
+        var installed = repairOnly ? null : await TryLoadInstalledAsync(mcPath, rulesContext, progress, token).ConfigureAwait(false);
+        var (launcher, version) = installed
+            ?? await InstallAsync(mcPath, rulesContext, javaPath, progress, token).ConfigureAwait(false);
 
         token.ThrowIfCancellationRequested();
-
-        // Phase 4: Verify and install all vanilla + Forge libraries, assets, and log config (0.65 -> 0.90)
-        Report(progress, "Verifying game files and libraries...", 0.65);
-
-        var version = await launcher.GetVersionAsync(installedVersionId, token).ConfigureAwait(false);
-
-        var verifyProgress = new CallbackProgress<InstallerProgressChangedEventArgs>(e =>
-        {
-            var fraction = e.TotalTasks > 0
-                ? Math.Clamp((double)e.ProgressedTasks / e.TotalTasks, 0.0, 1.0)
-                : (double?)null;
-            var label = string.IsNullOrWhiteSpace(e.Name)
-                ? "Downloading game files..."
-                : $"Checking {e.Name}...";
-            ReportScaled(progress, label, fraction, 0.65, 0.90);
-        });
-
-        // Verify the full inheritance chain (vanilla 1.7.10 parent first, then Forge)
-        // so assets, vanilla libs, and platform natives are always complete even when
-        // ForgeInstaller skips re-installing an already-present Forge profile.
-        var versionsToVerify = new List<IVersion>();
-        for (var current = version; current is not null; current = current.ParentVersion)
-        {
-            versionsToVerify.Add(current);
-        }
-        versionsToVerify.Reverse();
-
-        foreach (var ver in versionsToVerify)
-        {
-            await launcher.InstallAsync(ver, verifyProgress, null, token).ConfigureAwait(false);
-        }
-
-        token.ThrowIfCancellationRequested();
+        if (repairOnly) return;
 
         // Phase 5: Extract platform natives & build launch process (0.90 -> 0.98)
         Report(progress, "Extracting native libraries...", 0.92);
@@ -215,21 +172,27 @@ public static class GameRunner
         process.StartInfo.CreateNoWindow = true;
         process.EnableRaisingEvents = true;
         int nativeFailure = 0, startupFinished = 0;
-        void OnGameOutput(string? line)
+        // One reader per stream: their lines interleave.
+        var stdout = new Log4jReader(GameLog.Add);
+        var stderr = new Log4jReader(GameLog.Add);
+        void OnGameOutput(Log4jReader reader, string? line)
         {
-            GameLog.Game(line);
-            if (arm64 is null || line is null || Volatile.Read(ref startupFinished) == 1) return;
+            if (line is null) return;
+            reader.Feed(line);
+            if (arm64 is null || Volatile.Read(ref startupFinished) == 1) return;
             if (line.Contains(StartupFinishedMarker, StringComparison.Ordinal)) Volatile.Write(ref startupFinished, 1);
             else if (!line.Contains("[CHAT]", StringComparison.Ordinal) && HasNativeFailureMarker(line))
                 Volatile.Write(ref nativeFailure, 1);
         }
-        process.OutputDataReceived += (_, e) => OnGameOutput(e.Data);
-        process.ErrorDataReceived += (_, e) => OnGameOutput(e.Data);
+        process.OutputDataReceived += (_, e) => OnGameOutput(stdout, e.Data);
+        process.ErrorDataReceived += (_, e) => OnGameOutput(stderr, e.Data);
         var startedAt = DateTime.Now;
         process.Exited += (_, _) =>
         {
             int code;
             try { process.WaitForExit(); code = process.ExitCode; } catch (InvalidOperationException) { code = 0; }
+            stdout.Flush();
+            stderr.Flush();
             var crash = FindCrashReport(fullGameDir, startedAt);
             GameLog.Info($"Minecraft exited with code {code}.");
             string? crashText = null;
@@ -333,6 +296,70 @@ public static class GameRunner
         }
     }
 
+    /// <summary>The installed game, checked and completed from local version files, or null if a full install is needed.</summary>
+    private static async Task<(MinecraftLauncher, IVersion)?> TryLoadInstalledAsync(
+        MinecraftPath mcPath, RulesEvaluatorContext rulesContext, IProgress<LaunchProgress> progress, CancellationToken token)
+    {
+        if (!File.Exists(mcPath.GetVersionJsonPath(ForgeFullVersionId)) || !File.Exists(mcPath.GetVersionJsonPath(MinecraftVersion)))
+            return null;
+        try
+        {
+            var launcher = CreateLauncher(mcPath, rulesContext, localOnly: true);
+            var version = await launcher.GetVersionAsync(ForgeFullVersionId, token).ConfigureAwait(false);
+            await VerifyFilesAsync(launcher, version, progress, 0.25, token).ConfigureAwait(false);
+            return (launcher, version);
+        }
+        catch (Exception e) when (!token.IsCancellationRequested)
+        {
+            GameLog.Info($"The installed Minecraft is incomplete, installing again: {e.Message}");
+            return null;
+        }
+    }
+
+    private static async Task<(MinecraftLauncher, IVersion)> InstallAsync(
+        MinecraftPath mcPath, RulesEvaluatorContext rulesContext, string javaPath, IProgress<LaunchProgress> progress, CancellationToken token)
+    {
+        Report(progress, "Checking Minecraft 1.7.10 and Forge...", 0.25);
+        var launcher = CreateLauncher(mcPath, rulesContext);
+        var options = new ForgeInstallOptions
+        {
+            JavaPath = javaPath,
+            RulesContext = rulesContext,
+            RulesEvaluator = launcher.RulesEvaluator,
+            FileProgress = FileProgress(progress, "Installing Minecraft and Forge", 0.25, 0.65),
+            CancellationToken = token,
+            SkipIfAlreadyInstalled = true
+        };
+        var id = await InstallForgeWithoutAdAsync(launcher, options, token).ConfigureAwait(false);
+        token.ThrowIfCancellationRequested();
+        var version = await launcher.GetVersionAsync(id, token).ConfigureAwait(false);
+        await VerifyFilesAsync(launcher, version, progress, 0.65, token).ConfigureAwait(false);
+        return (launcher, version);
+    }
+
+    /// <summary>
+    /// Checks and completes libraries, assets and log config for the full inheritance chain
+    /// (vanilla first, then Forge), even when Forge itself was already installed.
+    /// </summary>
+    private static async Task VerifyFilesAsync(
+        MinecraftLauncher launcher, IVersion version, IProgress<LaunchProgress> progress, double from, CancellationToken token)
+    {
+        Report(progress, "Checking game files...", from);
+        var chain = new List<IVersion>();
+        for (IVersion? current = version; current is not null; current = current.ParentVersion) chain.Add(current);
+        chain.Reverse();
+        var fileProgress = FileProgress(progress, "Checking game files", from, 0.90);
+        foreach (var item in chain)
+            await launcher.InstallAsync(item, fileProgress, null, token).ConfigureAwait(false);
+    }
+
+    private static CallbackProgress<InstallerProgressChangedEventArgs> FileProgress(
+        IProgress<LaunchProgress> progress, string label, double from, double to) => new(e =>
+    {
+        if (e.TotalTasks <= 0) return;
+        ReportScaled(progress, $"{label} ({e.ProgressedTasks}/{e.TotalTasks})...", (double)e.ProgressedTasks / e.TotalTasks, from, to);
+    });
+
     // CmlLib's ForgeInstaller.Install() always opens Forge's adfoc.us page in the
     // player's browser after installing. This mirrors its InstallerRunner using the
     // library's public pieces, minus that popup.
@@ -363,9 +390,11 @@ public static class GameRunner
         return installer.VersionName;
     }
 
-    internal static MinecraftLauncher CreateLauncher(MinecraftPath mcPath, RulesEvaluatorContext rulesContext)
+    /// <param name="localOnly">Read only the version files on disk, without Mojang's online version list.</param>
+    internal static MinecraftLauncher CreateLauncher(MinecraftPath mcPath, RulesEvaluatorContext rulesContext, bool localOnly = false)
     {
         var parameters = MinecraftLauncherParameters.CreateDefault(mcPath, SharedHttpClient);
+        if (localOnly) parameters.VersionLoader = new CmlLib.Core.VersionLoader.LocalJsonVersionLoader(mcPath);
 
         // We manage Java 8 ourselves via Java8Runtime (Temurin x64, or Azul Zulu arm64 on Apple Silicon).
         // Remove Mojang's JavaFileExtractor so CmlLib does not download a second legacy JRE.
@@ -572,7 +601,7 @@ public static class GameRunner
 
     private static HttpClient CreateHttpClient()
     {
-        var client = new HttpClient
+        var client = new HttpClient(new SocketsHttpHandler { ConnectTimeout = TimeSpan.FromSeconds(15) })
         {
             Timeout = TimeSpan.FromMinutes(10)
         };

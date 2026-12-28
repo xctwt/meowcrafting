@@ -30,7 +30,7 @@ public sealed class MainWindow : Window
     private readonly HyperlinkButton _logsLink;
     private readonly LogsDialog _logs;
     private readonly StackPanel _errorActions;
-    private readonly Button _errorCopy;
+    private readonly Button _errorReport;
     private readonly Button _errorView;
     private readonly Button _settingsButton;
     private readonly AccountSwitch _accountSwitch;
@@ -49,6 +49,7 @@ public sealed class MainWindow : Window
     private readonly TextBlock _statusText;
     private readonly ProgressBar _progressBar;
     private readonly Border _errorBar;
+    private readonly Border _errorIcon;
     private readonly TextBlock _versionText;
     private readonly Border _updateBar;
     private readonly TextBlock _updateText;
@@ -63,6 +64,8 @@ public sealed class MainWindow : Window
     private bool _isLaunching;
     private bool _gameRunning;
     private bool _isCancelling;
+    private bool _isRepairing;
+    private bool _errorIsWarning;
     private CancellationTokenSource? _launchCts;
     private Func<bool, string>? _errorTitleFor;
     private Func<bool, string>? _errorDetailFor;
@@ -76,7 +79,7 @@ public sealed class MainWindow : Window
         _memoryMb = Math.Max(0, _service.MemoryMb);
 
         Width = 640;
-        Height = 400;
+        Height = 450;
         MinWidth = 560;
         MinHeight = 340;
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
@@ -175,17 +178,15 @@ public sealed class MainWindow : Window
             Margin = new Thickness(0, 0, 0, 12),
             Padding = new Thickness(14, 10, 6, 10),
             CornerRadius = new CornerRadius(4),
-            Background = new SolidColorBrush(Color.FromRgb(68, 39, 38)),
             BorderBrush = new SolidColorBrush(Color.FromArgb(25, 0, 0, 0)),
             BorderThickness = new Thickness(1),
         };
         var errorGrid = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto") };
-        errorGrid.Children.Add(new Border
+        _errorIcon = new Border
         {
             Width = 16,
             Height = 16,
             CornerRadius = new CornerRadius(8),
-            Background = new SolidColorBrush(Color.FromRgb(255, 153, 164)),
             Margin = new Thickness(0, 2, 12, 0),
             VerticalAlignment = VerticalAlignment.Top,
             Child = new TextBlock
@@ -197,21 +198,24 @@ public sealed class MainWindow : Window
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center,
             },
-        });
+        };
+        errorGrid.Children.Add(_errorIcon);
         var errorText = new StackPanel { Spacing = 2 };
         _errorTitle = new TextBlock { FontWeight = FontWeight.SemiBold };
         _errorMessage = new SelectableTextBlock { TextWrapping = TextWrapping.Wrap };
         errorText.Children.Add(_errorTitle);
         errorText.Children.Add(_errorMessage);
-        _errorCopy = new Button { Padding = new Thickness(12, 4), MinHeight = 0 };
-        _errorCopy.Click += async (_, _) =>
+        _errorReport = new Button { Padding = new Thickness(12, 4), MinHeight = 0 };
+        _errorReport.Click += async (_, _) =>
         {
-            if (await LogsDialog.CopyLogAsync(this)) _errorCopy.Content = Strings.LogCopied(_russian);
+            _errorReport.IsEnabled = false;
+            _errorReport.Content = await SaveReportAsync() ? Strings.ReportSaved(_russian) : Strings.ReportFailed(_russian);
+            _errorReport.IsEnabled = true;
         };
         _errorView = new Button { Padding = new Thickness(12, 4), MinHeight = 0 };
         _errorView.Click += (_, _) => OpenLogs();
         _errorActions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Margin = new Thickness(0, 8, 0, 0) };
-        _errorActions.Children.Add(_errorCopy);
+        _errorActions.Children.Add(_errorReport);
         _errorActions.Children.Add(_errorView);
         errorText.Children.Add(_errorActions);
         Grid.SetColumn(errorText, 1);
@@ -383,10 +387,11 @@ public sealed class MainWindow : Window
             onMemoryChanged: mb => { _memoryMb = mb; _service.MemoryMb = mb; TrySave(); },
             onJvmArgsChanged: args => { _service.JvmArgs = args; TrySave(); },
             onAppleSiliconChanged: on => { _service.AppleSiliconNative = on; TrySave(); },
+            onRepair: () => _ = StartRepairAsync(),
             onOpenFolder: () => Try(_service.OpenFolder, Strings.ErrorPrefixFolder),
             onClosed: () => _settingsButton.Focus());
         root.Children.Add(_settings);
-        _logs = new LogsDialog(onClosed: () => _logsLink.Focus());
+        _logs = new LogsDialog(SaveReportAsync, onClosed: () => _logsLink.Focus());
         root.Children.Add(_logs);
 
         Content = root;
@@ -512,7 +517,7 @@ public sealed class MainWindow : Window
     private void OpenSettings()
     {
         ClearError();
-        _settings.Open(_russian, _memoryMb, _service.JvmArgs ?? string.Empty, _service.AppleSiliconNative);
+        _settings.Open(_russian, _memoryMb, _service.JvmArgs ?? string.Empty, _service.AppleSiliconNative, !_gameRunning);
     }
 
     private void SetLanguage(bool russian)
@@ -541,7 +546,7 @@ public sealed class MainWindow : Window
         _microsoftNote.IsVisible = _useMicrosoft;
         _signedInCheck.IsVisible = name is not null;
         _microsoftNoteText.Text = name is not null ? Strings.SignedInAs(name, _russian)
-            : _isLaunching ? Strings.WaitingForSignIn(_russian)
+            : _isLaunching && !_isRepairing ? Strings.WaitingForSignIn(_russian)
             : Strings.MicrosoftHint(_russian);
         _signOutLink.Content = Strings.SignOut(_russian);
         _signOutLink.IsVisible = name is not null && !_isLaunching;
@@ -623,27 +628,10 @@ public sealed class MainWindow : Window
         _service.MemoryMb = _memoryMb;
         TrySave();
 
-        _isLaunching = true;
-        _isCancelling = false;
-        var cts = new CancellationTokenSource();
-        _launchCts = cts;
-        SetIdle(false);
-        SetStatus(Strings.LaunchingStatus, null);
-
-        // Progress<T> posts back to the UI thread it was created on.
-        var progress = new Progress<LaunchProgress>(p =>
+        await RunJobAsync(Strings.LaunchingStatus, Strings.ErrorPrefixLaunch, Strings.CancelledStatus, async (progress, token) =>
         {
-            if (!_isLaunching || _isCancelling) return;
-            var message = p.Message;
-            SetStatus(_ => message, p.Fraction);
-            ShowSignInCode(p.SignIn);
-            if (p.SignedInAs is { } account) ShowAccount(account);
-        });
-
-        bool exited = false;
-        try
-        {
-            await _service.PlayAsync(progress, cts.Token, exit =>
+            bool exited = false;
+            await _service.PlayAsync(progress, token, exit =>
                 Avalonia.Threading.Dispatcher.UIThread.Post(() => { exited = true; OnGameExited(exit); }));
             // Play stays locked until Minecraft exits; its window takes a while to appear.
             if (!exited)
@@ -651,30 +639,100 @@ public sealed class MainWindow : Window
                 _gameRunning = true;
                 SetStatus(Strings.GameRunningStatus, null);
             }
+        });
+    }
+
+    private async Task StartRepairAsync()
+    {
+        if (_isLaunching || _gameRunning) return;
+        ClearError();
+        _isRepairing = true;
+        try
+        {
+            await RunJobAsync(Strings.RepairingStatus, Strings.RepairFailed, Strings.RepairCancelled, async (progress, token) =>
+            {
+                int files = await _service.RepairAsync(progress, token);
+                SetStatus(ru => Strings.RepairDone(files, ru), null);
+            });
+        }
+        finally
+        {
+            _isRepairing = false;
+        }
+    }
+
+    /// <summary>Runs Play or Repair with the progress bar, Cancel and error handling.</summary>
+    private async Task RunJobAsync(Func<bool, string> startStatus, Func<bool, string> errorTitle, Func<bool, string> cancelledStatus,
+        Func<IProgress<LaunchProgress>, CancellationToken, Task> job)
+    {
+        _isLaunching = true;
+        _isCancelling = false;
+        var cts = new CancellationTokenSource();
+        _launchCts = cts;
+        SetIdle(false);
+        SetStatus(startStatus, null);
+
+        // Progress<T> posts back to the UI thread it was created on.
+        var progress = new Progress<LaunchProgress>(p =>
+        {
+            if (!_isLaunching || _isCancelling || _launchCts != cts) return;
+            var message = p.Message;
+            SetStatus(p.Transfer is { } transfer ? ru => Strings.Downloading(transfer, ru) : _ => message, p.Fraction);
+            ShowSignInCode(p.SignIn);
+            if (p.SignedInAs is { } account) ShowAccount(account);
+            if (p.UpdateFailed is { } reason)
+            {
+                // Stays up while the game loads, until the player closes it or presses Play again.
+                var version = _service.InstalledPackVersion();
+                ShowError(ru => Strings.UpdateFailedPlayingOld(version, ru), ru => Strings.UpdateFailedPlayingOldDetail(reason, ru), warning: true);
+            }
+        });
+
+        try
+        {
+            await job(progress, cts.Token);
             _progressBar.IsVisible = false;
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (cts.IsCancellationRequested)
         {
-            SetStatus(Strings.CancelledStatus, null);
+            SetStatus(cancelledStatus, null);
             _progressBar.IsVisible = false;
         }
         catch (Exception ex)
         {
             _statusPanel.IsVisible = false;
             _statusFor = null;
-            GameLog.Info($"Launch failed: {ex}");
-            ShowError(Strings.ErrorPrefixLaunch, ex.Message);
+            GameLog.Info($"{errorTitle(false)}: {ex}");
+            ShowError(errorTitle, ex.Message);
         }
         finally
         {
             _signInPanel.IsVisible = false;
             _shownCode = null;
-            UpdateAccountUi();
             _isLaunching = false;
+            UpdateAccountUi();
             RefreshVersionText();
             _launchCts = null;
             cts.Dispose();
             SetIdle(true);
+        }
+    }
+
+    /// <summary>Saves the report zip and shows it in the file manager, ready to send.</summary>
+    private async Task<bool> SaveReportAsync()
+    {
+        try
+        {
+            var path = await Task.Run(_service.SaveReport);
+            GameLog.Info($"Report saved: {path}");
+            try { BugReport.Reveal(path); }
+            catch (Exception e) when (e is System.ComponentModel.Win32Exception or InvalidOperationException) { }
+            return true;
+        }
+        catch (Exception e)
+        {
+            GameLog.Info($"Saving the report failed: {e.Message}");
+            return false;
         }
     }
 
@@ -707,15 +765,19 @@ public sealed class MainWindow : Window
         _accountSwitch.IsEnabled = idle;
         _restartButton.IsEnabled = idle;
         _signOutLink.IsVisible = idle && _signedInCheck.IsVisible;
-        if (!idle && _useMicrosoft && !_signedInCheck.IsVisible) _microsoftNoteText.Text = Strings.WaitingForSignIn(_russian);
+        if (!idle && !_isRepairing && _useMicrosoft && !_signedInCheck.IsVisible) _microsoftNoteText.Text = Strings.WaitingForSignIn(_russian);
         _nicknameInput.IsEnabled = idle;
         _settingsButton.IsEnabled = idle;
     }
 
     private void ShowError(Func<bool, string> title, string detail) => ShowError(title, _ => detail);
 
-    private void ShowError(Func<bool, string> title, Func<bool, string> detail)
+    private void ShowError(Func<bool, string> title, Func<bool, string> detail, bool warning = false)
     {
+        _errorIsWarning = warning;
+        // Windows InfoBar colours: yellow for warnings, red for errors.
+        _errorBar.Background = new SolidColorBrush(warning ? Color.FromRgb(67, 53, 25) : Color.FromRgb(68, 39, 38));
+        _errorIcon.Background = new SolidColorBrush(warning ? Color.FromRgb(252, 225, 0) : Color.FromRgb(255, 153, 164));
         _errorTitleFor = title;
         _errorDetailFor = detail;
         RenderError();
@@ -747,8 +809,8 @@ public sealed class MainWindow : Window
 
     private void RenderError()
     {
-        _errorActions.IsVisible = !GameLog.IsEmpty;
-        _errorCopy.Content = Strings.CopyLogButton(_russian);
+        _errorActions.IsVisible = !_errorIsWarning && !GameLog.IsEmpty;
+        _errorReport.Content = Strings.SaveReport(_russian);
         _errorView.Content = Strings.ViewLog(_russian);
         _errorTitle.Text = _errorTitleFor?.Invoke(_russian) ?? "";
         var detail = _errorDetailFor?.Invoke(_russian) ?? "";

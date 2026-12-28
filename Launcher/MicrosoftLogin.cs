@@ -101,12 +101,20 @@ internal sealed class MicrosoftLogin
         while (DateTimeOffset.UtcNow < deadline)
         {
             await Task.Delay(TimeSpan.FromSeconds(interval), token);
-            var poll = await PostFormAsync(TokenUrl, new()
+            JsonObject poll;
+            try
             {
-                ["client_id"] = _clientId,
-                ["grant_type"] = "urn:ietf:params:oauth:grant-type:device_code",
-                ["device_code"] = deviceCode,
-            }, token, allowError: true);
+                poll = await PostFormAsync(TokenUrl, new()
+                {
+                    ["client_id"] = _clientId,
+                    ["grant_type"] = "urn:ietf:params:oauth:grant-type:device_code",
+                    ["device_code"] = deviceCode,
+                }, token, allowError: true);
+            }
+            catch (Exception e) when (e is HttpRequestException or OperationCanceledException && !token.IsCancellationRequested)
+            {
+                continue; // One lost request shouldn't end the sign-in: ask again until the code expires.
+            }
             var error = poll["error"]?.GetValue<string>();
             if (error is null && poll["access_token"] is { } at)
                 return await FinishAsync(at.GetValue<string>(), poll["refresh_token"]?.GetValue<string>(), token);
